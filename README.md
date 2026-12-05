@@ -21,9 +21,12 @@ Measured on a 34-mutant workload (Python 3.14, 20 cores): muta runs the full sui
 
 ## Installation
 
+Download a prebuilt binary for your platform from the
+[releases page](https://github.com/tuan3w/muta/releases), or build from source:
+
 ```bash
 cargo install --path crates/muta_cli
-# or build from source
+# or
 cargo build --release
 ```
 
