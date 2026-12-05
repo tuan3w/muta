@@ -156,7 +156,7 @@ impl Runner {
     fn run_single(&self, m: &Mutant) -> MutantOutcome {
         let env = build_env(&self.root, &self.cfg.hook_dir, m);
         let mut cmd = Command::new(&self.cfg.python);
-        cmd.arg("-m").arg("pytest").arg("-p").arg("muta_plugin");
+        cmd.arg("-m").arg("pytest").arg("-p").arg("muta_plugin").arg("--capture=no");
         cmd.args(&self.cfg.test_args);
         cmd.current_dir(&self.root);
         cmd.envs(env);
