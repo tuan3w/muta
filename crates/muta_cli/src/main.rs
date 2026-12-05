@@ -626,6 +626,7 @@ fn run(
     let hook_dir = cli.hook_dir.clone().unwrap_or_else(|| {
         [
             exe_dir.join("hook"),
+            exe_dir.clone(),
             exe_dir.join("..").join("hook"),
             PathBuf::from("hook"),
         ]
