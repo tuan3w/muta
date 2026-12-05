@@ -121,7 +121,7 @@ fn collect_python_files(root: &Path, exclude: &[String], exclude_tests: bool) ->
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
-            !matches!(name.as_ref(), ".git" | ".venv" | "venv" | "target" | "__pycache__" | ".muta" | "node_modules")
+            !matches!(name.as_ref(), ".git" | ".venv" | "venv" | "target" | "__pycache__" | ".muta" | "mutants" | "node_modules")
         })
     {
         let entry = entry?;
