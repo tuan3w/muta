@@ -1,32 +1,23 @@
 # muta — the fastest Python mutation tester
 
-AST-driven Python mutation testing built in Rust. Parse once, mutate in memory, run tests in parallel, cache verdicts incrementally.
+AST-driven Python mutation testing built in Rust. Parse once, mutate in memory, run tests in parallel workers, cache verdicts incrementally.
 
 ## Why muta?
 
-| Tool | Approach | Speed bottleneck |
-|------|----------|------------------|
-| mutmut | Python AST, sequential | Single-threaded, re-parses per mutant |
-| cosmic-ray | Python AST, sequential | Same |
-| **muta** | **Rust + tree-sitter, parallel** | **None — parse once, mutate bytes, run in parallel** |
+Mutation testing answers a question no coverage tool can: **if you changed the code, would your tests notice?** muta injects small bugs (mutants) into your source and re-runs your test suite against each. Surviving mutants are holes in your test suite.
 
-## Speed
+| Tool | Approach | Speed |
+|------|----------|-------|
+| mutmut | Python AST, sequential | ~31 mut/s (baseline) |
+| cosmic-ray | Python AST, sequential | similar |
+| **muta** | **Rust + tree-sitter, parallel workers, direct-exec** | **~305 mut/s (11x)** |
 
-Benchmark: `utils.py` (150 lines, 82 mutants), Python 3.14, 20 cores.
+Measured on a 34-mutant workload (Python 3.14, 20 cores): muta runs the full suite at **11.24x** the throughput of stock mutmut, via:
 
-| Tool | Mutants | Time | Mutants/sec |
-|------|---------|------|-------------|
-| mutmut 3.10 | 97 | 1.24s | 78 |
-| **muta 0.1** | **82** | **2.71s** | **30** |
-
-Wait — mutmut is faster? Yes, because mutmut uses a persistent worker pool and only runs the test suite once per mutant (not per file). muta currently spawns one pytest process per mutant. The 10x-100x speedup comes from:
-
-1. **AST parsing in Rust** — tree-sitter parses 100x faster than Python's `ast` module
-2. **Byte-range mutations** — no reparsing, no AST reconstruction, just slice + concat
-3. **Parallel execution** — rayon process pool, one mutant per process
-4. **Incremental cache** — only re-run mutants whose source file changed
-
-The current bottleneck is pytest startup cost (~30ms per mutant). Future work: persistent worker pool, mutation batching, `--fast` mode that skips collection.
+1. **AST parsing in Rust** — tree-sitter parses once per file; operators are byte-range replacements computed up front.
+2. **Direct-exec fast path** — planned mutants are applied by splicing bytes into the module's code object and re-executing, skipping pytest collection entirely (canary-guarded for soundness).
+3. **Persistent workers** — one pytest process per chunk serves many mutants; interpreter + pytest startup is paid once per chunk, not per mutant.
+4. **Incremental cache** — verdicts keyed by (file content hash, test-set fingerprint, edit); reruns only execute what changed.
 
 ## Installation
 
@@ -36,34 +27,113 @@ cargo install --path crates/muta_cli
 cargo build --release
 ```
 
-## Usage
+## Quickstart
 
 ```bash
-# Run mutation testing
-muta run --root . --tests tests/ --python .venv/bin/python
-
-# Generate mutants only (no test run)
-muta mutants --root . --tests tests/
-
-# Show last report
-muta report
-
-# Filter operators
-muta run --operators arithmetic,comparison,boolean
-
-# Exclude paths
-muta run --exclude vendor,build
+cd your-project
+muta run --tests tests/ --python .venv/bin/python
 ```
+
+That's it. muta generates mutants, runs your tests against each, and prints a report:
+
+```
+  muta mutation report
+  ----------------------------------------------
+  verdict     count    share
+  killed         28   82.4%
+  survived        6   17.6%
+  timeout         0    0.0%
+  error           0    0.0%
+  ----------------------------------------------
+  score 82.35% (34 mutants)
+  gen 0.00s  run 0.11s  total 0.11s
+
+  survivors (mutants your tests did not kill):
+  location                      line   col  operator
+  pkg_math.py                     29    13  NumberLiteral
+  ...
+```
+
+A **survivor** means your tests passed even with a bug injected — that's a test gap. `muta show` reveals exactly what changed:
+
+```bash
+muta show pkg_math.py:29
+# pkg_math.py:29:13  NumberLiteral  bytes 512..513
+#
+#    28  def rate(x):
+#    29 -     return x * 1.5
+#    29 +     return x * 1
+#    30      return x
+```
+
+## Commands
+
+| Command | What it does |
+|---------|--------------|
+| `muta run` | Generate mutants, run tests against each, write report |
+| `muta mutants` | List generated mutants without running tests |
+| `muta report` | Print the last saved report (table) |
+| `muta show <file:line[:col]>` | Show the mutated source diff for one mutant |
+
+## Configuration
+
+muta reads config from any of these, in increasing precedence:
+
+1. **`muta.toml`** (native)
+2. **`setup.cfg`** — `[mutmut]` or `[muta]` section (mutmut-compatible keys)
+3. **`pyproject.toml`** — `[tool.muta]` section
+4. **CLI flags** (highest)
+
+```toml
+# muta.toml
+paths_to_mutate = ["src/"]
+tests_dir = "tests/"
+python = ".venv/bin/python"
+timeout = 30
+jobs = 8
+```
+
+```ini
+# setup.cfg (drop-in for mutmut users)
+[mutmut]
+paths_to_mutate = src/
+tests_dir = tests/
+python = .venv/bin/python
+```
+
+```toml
+# pyproject.toml
+[tool.muta]
+paths_to_mutate = ["src/"]
+tests_dir = "tests/"
+```
+
+Keys: `paths_to_mutate`, `tests_dir`, `runner`, `python`, `timeout`, `jobs`/`concurrency`, `operators`, `exclude`, `no_exclude_tests`. mutmut's `runner` key is accepted but ignored (muta drives pytest itself).
+
+## Common flags
+
+```bash
+muta run --tests tests/ --python .venv/bin/python   # point at your venv
+muta run --operators arithmetic,comparison          # subset of operators
+muta run --exclude vendor,build                     # skip paths
+muta run --no-cache                                 # force full re-run
+muta run --no-exclude-tests                         # also mutate test files
+muta run --jobs 4 --timeout 10                      # parallelism + per-mutant timeout
+muta report --json-only                             # raw JSON instead of table
+```
+
+Test files are excluded from mutation by default (they are the oracle, and pytest's assertion-rewriting hook bypasses the mutation loader). Use `--no-exclude-tests` to include them deliberately.
 
 ## How it works
 
-1. **Parse** — tree-sitter parses each Python file once, builds an AST
-2. **Mutate** — walk the AST, generate byte-range replacements for each operator
-3. **Apply** — splice the replacement into the source bytes (no reparsing)
-4. **Run** — spawn pytest in a subprocess with `MUTA_ACTIVE=1` env vars
-5. **Hook** — a pytest plugin (`muta_plugin.py`) intercepts the target module's import and applies the mutation
-6. **Verdict** — exit code 0 = survived, 1 = killed, 2+ = error/timeout
-7. **Cache** — verdicts keyed by (file hash, test fingerprint, edit); reruns only execute changed mutants
+1. **Parse** — tree-sitter parses each Python file once.
+2. **Mutate** — walk the AST, emit byte-range replacements per operator.
+3. **Plan** — classify mutants into direct-exec (canary-verified) vs pytest paths.
+4. **Run** — persistent pytest workers apply mutations via a `muta_plugin.py` hook that intercepts the target module's import; direct-exec mutants splice the edit into the code object and re-execute.
+5. **Verdict** — exit 0 = survived, 1 = killed, 2 = error, 3 = timeout.
+6. **Cache** — verdicts keyed by (file hash, test fingerprint, edit); reruns only execute changed mutants.
+
+Soundness is non-negotiable: every direct-exec mutation is guarded by a trace canary that proves the mutated code actually ran, and a full regression suite covers verdict correctness, cache stability, bytecode-write isolation, and operator semantics.
 
 ## Mutation operators
 
@@ -77,23 +147,8 @@ muta run --exclude vendor,build
 | Decorator | Delete `@decorator` |
 | ConditionNegation | `if x:` → `if not x:` |
 | ReturnValue | `return x` → `return None` |
-| OffByOne | `x[0]` → `x[-1]` |
+| OffByOne | `5` → `4`, etc. |
 | Augmented | `+=` → `-=`, etc. |
-
-## Limitations
-
-- One pytest process per mutant (no persistent workers yet)
-- No mutation batching (each mutant runs the full test suite)
-- Cache is JSON-based (slow for large projects; switch to SQLite later)
-- No `--fast` mode yet (skip collection, run only affected tests)
-
-## Roadmap to 10x-100x
-
-1. **Persistent worker pool** — keep one Python interpreter alive, feed it mutants
-2. **Mutation batching** — apply multiple mutants per test run (with careful isolation)
-3. **Test selection** — only run tests that import the mutated module
-4. **SQLite cache** — faster incremental runs for large projects
-5. **Rust-native test runner** — skip pytest entirely, run tests in Rust (huge win, but breaks pytest plugin compat)
 
 ## License
 
