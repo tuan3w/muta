@@ -1,0 +1,19 @@
+[package]
+name = "muta_engine"
+description = "Fast Python mutation testing engine: AST operators, parallel runner, incremental cache."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+num_cpus.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tree-sitter.workspace = true
+tree-sitter-python.workspace = true
+walkdir.workspace = true
