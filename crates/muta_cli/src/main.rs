@@ -623,6 +623,11 @@ fn run(
             .map(|o| serde_json::json!({
                 "path": o.path, "line": o.line, "col": o.col, "operator": o.operator,
             })).collect::<Vec<_>>(),
+        "errored": outcomes.iter().filter(|o| o.verdict == TestVerdict::Error)
+            .map(|o| serde_json::json!({
+                "path": o.path, "line": o.line, "col": o.col, "operator": o.operator,
+                "detail": o.detail,
+            })).collect::<Vec<_>>(),
     });
 
     if let Some(path) = &cli.json {
@@ -694,6 +699,27 @@ fn print_report_table(report: &serde_json::Value) {
             println!(
                 "  ... and {} more (see .muta/report.json)",
                 survivors.len() - 20
+            );
+        }
+    }
+    let errored = report["errored"].as_array();
+    if let Some(errored) = errored.filter(|e| !e.is_empty()) {
+        println!();
+        println!("  errored mutants (could not be executed — check these):");
+        println!("  {:<28} {:>5} {:>5}  operator", "location", "line", "col");
+        for o in errored.iter().take(20) {
+            println!(
+                "  {:<28} {:>5} {:>5}  {}",
+                o["path"].as_str().unwrap_or("?"),
+                o["line"].as_u64().unwrap_or(0),
+                o["col"].as_u64().unwrap_or(0),
+                o["operator"].as_str().unwrap_or("?"),
+            );
+        }
+        if errored.len() > 20 {
+            println!(
+                "  ... and {} more (see .muta/report.json)",
+                errored.len() - 20
             );
         }
     }

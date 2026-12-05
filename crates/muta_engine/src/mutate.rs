@@ -439,9 +439,12 @@ fn condition_negation(
     node: tree_sitter::Node<'_>,
     _ops: &[Operator],
 ) -> Option<RawMutant> {
+    // tree-sitter if_statement/while_statement expose the condition via the
+    // "condition" field; named_child(1) is the body (consequence), which would
+    // produce `not (return x)` -> syntax error. Field first, positional fallback.
     let cond = node
-        .named_child(1)
-        .or_else(|| node.child_by_field_name("condition"))?;
+        .child_by_field_name("condition")
+        .or_else(|| node.named_child(1))?;
     let t = text(src, cond);
     if t.starts_with(b"not ") {
         // `not x` -> `x`
