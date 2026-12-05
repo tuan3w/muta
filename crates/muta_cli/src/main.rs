@@ -95,6 +95,11 @@ enum Cmd {
     Mutants,
     /// Print the last saved report.
     Report,
+    /// Show the mutated source for one mutant (file:line[:col]).
+    Show {
+        /// Mutant location, e.g. calc.py:12 or calc.py:12:8.
+        mutant: String,
+    },
 }
 
 fn parse_operators(names: &[String]) -> Result<Vec<Operator>> {
@@ -455,7 +460,93 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Show { mutant } => show(&mutant, &operators, &sources),
         Cmd::Run => run(&cli, &root, &operators, test_args, jobs, &sources),
+    }
+}
+
+/// `muta show <file:line[:col]>`: print the original and mutated source for
+/// one mutant, highlighting the edited range.
+fn show(spec: &str, operators: &[Operator], sources: &HashMap<Arc<str>, SourceFile>) -> Result<()> {
+    // Parse "path:line" or "path:line:col".
+    let (path, line, col) = parse_mutant_spec(spec)?;
+    let sf = sources
+        .get(path.as_str())
+        .with_context(|| format!("no source file {path:?} in scan set"))?;
+    let mutants = muta_engine::mutate::collect_mutants(sf, operators)?;
+    let matches: Vec<&Mutant> = mutants
+        .iter()
+        .filter(|m| m.line == line && col.map(|c| m.col == c).unwrap_or(true))
+        .collect();
+    match matches.len() {
+        0 => {
+            let loc = format!(
+                "{path}:{line}{}",
+                col.map(|c| format!(":{c}")).unwrap_or_default()
+            );
+            bail!("no mutant at {loc}")
+        }
+        1 => {}
+        n => {
+            eprintln!("{n} mutants at {path}:{line}; disambiguate with :col");
+            for m in &matches {
+                eprintln!("  {}:{}:{} {:?}", m.path, m.line, m.col, m.operator);
+            }
+            bail!("ambiguous mutant location");
+        }
+    }
+    let m = matches[0];
+    let mutated = sf.apply(m.start, m.end, &m.replacement);
+    let orig = String::from_utf8_lossy(&sf.bytes);
+    let mutated_src = String::from_utf8_lossy(&mutated);
+    println!(
+        "{}:{}:{}  {:?}  bytes {}..{}",
+        m.path, m.line, m.col, m.operator, m.start, m.end
+    );
+    println!();
+    print_diff(&orig, &mutated_src);
+    Ok(())
+}
+
+fn parse_mutant_spec(spec: &str) -> Result<(String, u32, Option<u32>)> {
+    let mut parts = spec.split(':');
+    let path = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("invalid mutant spec {spec:?} (want file:line[:col])"))?
+        .to_string();
+    let line = parts
+        .next()
+        .with_context(|| format!("invalid mutant spec {spec:?} (want file:line[:col])"))?
+        .parse::<u32>()
+        .with_context(|| format!("invalid line in {spec:?}"))?;
+    let col = match parts.next() {
+        Some(c) => Some(
+            c.parse::<u32>()
+                .with_context(|| format!("invalid col in {spec:?}"))?,
+        ),
+        None => None,
+    };
+    if parts.next().is_some() {
+        bail!("invalid mutant spec {spec:?} (want file:line[:col])");
+    }
+    Ok((path, line, col))
+}
+
+/// Minimal unified-ish diff: print lines, marking changed ones.
+fn print_diff(orig: &str, mutated: &str) {
+    let o: Vec<&str> = orig.lines().collect();
+    let m: Vec<&str> = mutated.lines().collect();
+    let n = o.len().max(m.len());
+    for i in 0..n {
+        let ol = o.get(i).copied().unwrap_or("");
+        let ml = m.get(i).copied().unwrap_or("");
+        if ol == ml {
+            println!("  {:>4}  {}", i + 1, ol);
+        } else {
+            println!("  {:>4} - {}", i + 1, ol);
+            println!("  {:>4} + {}", i + 1, ml);
+        }
     }
 }
 
