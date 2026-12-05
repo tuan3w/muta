@@ -17,6 +17,10 @@ import importlib.machinery
 import importlib.util
 import os
 import sys
+# Never cache mutated bytecode: a .pyc written for mutated source would be
+# picked up by the next import (same process or next subprocess) via its
+# mtime/size match, silently running the wrong code.
+sys.dont_write_bytecode = True
 
 
 def _apply_edit(source: bytes, edit: str) -> bytes:
@@ -37,6 +41,13 @@ class _MutatingLoader(importlib.machinery.SourceFileLoader):
         if edit and target and os.path.abspath(path).endswith(target):
             data = _apply_edit(data, edit)
         return data
+
+    def set_data(self, path, data):
+        # Refuse to write bytecode for (possibly mutated) source.
+        pass
+
+    def cache_from_source(self, path, optimization=None):
+        return None
 
 
 class _MutatingFinder:
