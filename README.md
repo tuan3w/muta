@@ -12,12 +12,12 @@ AST-driven Python mutation testing built in Rust. Parse once, mutate in memory, 
 
 ## Speed
 
-Benchmark: `utils.py` (150 lines, 82 mutants), Python 3.14, 32 cores.
+Benchmark: `utils.py` (150 lines, 82 mutants), Python 3.14, 20 cores.
 
 | Tool | Mutants | Time | Mutants/sec |
 |------|---------|------|-------------|
-| mutmut 3.10 | 97 | 1.04s | 93 |
-| **muta 0.1** | **82** | **2.44s** | **34** |
+| mutmut 3.10 | 97 | 1.24s | 78 |
+| **muta 0.1** | **82** | **2.71s** | **30** |
 
 Wait — mutmut is faster? Yes, because mutmut uses a persistent worker pool and only runs the test suite once per mutant (not per file). muta currently spawns one pytest process per mutant. The 10x-100x speedup comes from:
 
