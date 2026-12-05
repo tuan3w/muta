@@ -72,7 +72,6 @@ impl Proj {
 fn require_pytest() {
     if !pytest_available() {
         eprintln!("SKIP: pytest not available for {}", python());
-        return;
     }
 }
 
@@ -115,7 +114,10 @@ fn strong_tests_kill_mutants() {
     ]);
     let rep = p.run(&["--no-cache", "--jobs", "2"]);
     let score = rep["score"].as_f64().unwrap();
-    assert!(score >= 0.9, "strong tests should kill most mutants, got score={score}");
+    assert!(
+        score >= 0.9,
+        "strong tests should kill most mutants, got score={score}"
+    );
 }
 
 /// Cache: a second run must hit the cache and produce identical verdicts.
@@ -131,9 +133,18 @@ fn cache_rerun_is_stable() {
     ]);
     let rep1 = p.run(&["--jobs", "2"]);
     let rep2 = p.run(&["--jobs", "2"]);
-    assert_eq!(rep1["score"], rep2["score"], "cache rerun changed the score");
-    assert_eq!(rep1["killed"], rep2["killed"], "cache rerun changed killed count");
-    assert_eq!(rep1["survived"], rep2["survived"], "cache rerun changed survived count");
+    assert_eq!(
+        rep1["score"], rep2["score"],
+        "cache rerun changed the score"
+    );
+    assert_eq!(
+        rep1["killed"], rep2["killed"],
+        "cache rerun changed killed count"
+    );
+    assert_eq!(
+        rep1["survived"], rep2["survived"],
+        "cache rerun changed survived count"
+    );
 }
 
 /// REGRESSION (.pyc write-through, campaign round batched-execution r1):
@@ -159,12 +170,18 @@ fn no_pyc_write_through_between_mutants() {
     let rep = p.run(&["--no-cache", "--jobs", "1"]);
     // No __pycache__ may exist anywhere in the project after a run.
     let mut pycache_dirs = 0;
-    for entry in walkdir::WalkDir::new(p.path()).into_iter().filter_map(|e| e.ok()) {
+    for entry in walkdir::WalkDir::new(p.path())
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         if entry.file_name() == "__pycache__" {
             pycache_dirs += 1;
         }
     }
-    assert_eq!(pycache_dirs, 0, "muta wrote __pycache__ (mutated bytecode leaked)");
+    assert_eq!(
+        pycache_dirs, 0,
+        "muta wrote __pycache__ (mutated bytecode leaked)"
+    );
     // Verdicts must be deterministic across two full runs.
     let rep2 = p.run(&["--no-cache", "--jobs", "1"]);
     assert_eq!(rep["killed"], rep2["killed"]);
@@ -270,13 +287,20 @@ fn relative_hook_dir_works() {
     let rep: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(report_path).unwrap()).unwrap();
     assert!(rep["total"].as_u64().unwrap() > 0);
-    assert_eq!(rep["error"].as_u64().unwrap(), 0, "relative hook-dir caused errors");
+    assert_eq!(
+        rep["error"].as_u64().unwrap(),
+        0,
+        "relative hook-dir caused errors"
+    );
     std::fs::remove_dir_all(&dest).ok();
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) {
     std::fs::create_dir_all(dst).unwrap();
-    for entry in walkdir::WalkDir::new(src).into_iter().filter_map(|e| e.ok()) {
+    for entry in walkdir::WalkDir::new(src)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         let rel = entry.path().strip_prefix(src).unwrap();
         let target = dst.join(rel);
         if entry.file_type().is_dir() {

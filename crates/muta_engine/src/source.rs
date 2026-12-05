@@ -14,11 +14,18 @@ pub struct SourceFile {
 
 impl SourceFile {
     pub fn new(path: impl Into<Arc<str>>, bytes: Vec<u8>) -> Self {
-        Self { path: path.into(), bytes: bytes.into() }
+        Self {
+            path: path.into(),
+            bytes: bytes.into(),
+        }
     }
 
     pub fn len(&self) -> usize {
         self.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
     }
 
     /// Apply a single byte-range replacement.
