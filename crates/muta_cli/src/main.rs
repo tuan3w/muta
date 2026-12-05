@@ -20,7 +20,11 @@ use muta_engine::runner::{MutantOutcome, RunConfig, Runner, TestVerdict};
 use muta_engine::source::SourceFile;
 
 #[derive(Parser)]
-#[command(name = "muta", version, about = "AST-driven Python mutation testing, built for speed")]
+#[command(
+    name = "muta",
+    version,
+    about = "AST-driven Python mutation testing, built for speed"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -74,9 +78,13 @@ struct Cli {
     #[arg(long, global = true)]
     hook_dir: Option<PathBuf>,
 
-    /// Output JSON report to this file.
+    /// Write the JSON report to this file in addition to the human-readable one.
     #[arg(long, global = true)]
     json: Option<PathBuf>,
+
+    /// Print the raw JSON report instead of the human-readable table.
+    #[arg(long, global = true)]
+    json_only: bool,
 }
 
 #[derive(Subcommand)]
@@ -115,15 +123,26 @@ fn parse_operators(names: &[String]) -> Result<Vec<Operator>> {
     Ok(out)
 }
 
-fn collect_python_files(root: &Path, exclude: &[String], exclude_tests: bool) -> Result<Vec<PathBuf>> {
+fn collect_python_files(
+    root: &Path,
+    exclude: &[String],
+    exclude_tests: bool,
+) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    for entry in WalkDir::new(root)
-        .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !matches!(name.as_ref(), ".git" | ".venv" | "venv" | "target" | "__pycache__" | ".muta" | "mutants" | "node_modules")
-        })
-    {
+    for entry in WalkDir::new(root).into_iter().filter_entry(|e| {
+        let name = e.file_name().to_string_lossy();
+        !matches!(
+            name.as_ref(),
+            ".git"
+                | ".venv"
+                | "venv"
+                | "target"
+                | "__pycache__"
+                | ".muta"
+                | "mutants"
+                | "node_modules"
+        )
+    }) {
         let entry = entry?;
         if !entry.file_type().is_file() {
             continue;
@@ -142,7 +161,10 @@ fn collect_python_files(root: &Path, exclude: &[String], exclude_tests: bool) ->
         }
         if exclude_tests {
             let name = entry.file_name().to_string_lossy();
-            let is_test = name.starts_with("test_") || name.ends_with("_test.py") || rel.starts_with("tests/") || rel.starts_with("test/");
+            let is_test = name.starts_with("test_")
+                || name.ends_with("_test.py")
+                || rel.starts_with("tests/")
+                || rel.starts_with("test/");
             if is_test {
                 continue;
             }
@@ -187,13 +209,13 @@ fn parse_setup_cfg(text: &str) -> std::collections::BTreeMap<String, Vec<(String
             sections.entry(current.clone().unwrap()).or_default();
             continue;
         }
-        if let Some(sec) = &current {
-            if let Some((k, v)) = line.split_once('=') {
-                sections
-                    .get_mut(sec)
-                    .unwrap()
-                    .push((k.trim().to_string(), v.trim().to_string()));
-            }
+        if let Some(sec) = &current
+            && let Some((k, v)) = line.split_once('=')
+        {
+            sections
+                .get_mut(sec)
+                .unwrap()
+                .push((k.trim().to_string(), v.trim().to_string()));
         }
     }
     sections
@@ -212,33 +234,49 @@ fn load_config(root: &Path) -> Config {
     let mut cfg = Config::default();
 
     // 1. muta.toml (Rust-native, toml table at top level)
-    if let Ok(text) = std::fs::read_to_string(root.join("muta.toml")) {
-        if let Ok(v) = text.parse::<toml::Value>() {
-            let t = &v;
-            if let Some(x) = t.get("paths_to_mutate").and_then(|x| x.as_array()) {
-                cfg.paths_to_mutate = x.iter().filter_map(|x| x.as_str()).map(String::from).collect();
-            }
-            if let Some(x) = t.get("tests").and_then(|x| x.as_array()) {
-                cfg.tests = x.iter().filter_map(|x| x.as_str()).map(String::from).collect();
-            }
-            if let Some(x) = t.get("python").and_then(|x| x.as_str()) {
-                cfg.python = Some(String::from(x));
-            }
-            if let Some(x) = t.get("timeout").and_then(|x| x.as_integer()) {
-                cfg.timeout = Some(x as u64);
-            }
-            if let Some(x) = t.get("jobs").and_then(|x| x.as_integer()) {
-                cfg.jobs = Some(x as usize);
-            }
-            if let Some(x) = t.get("operators").and_then(|x| x.as_array()) {
-                cfg.operators = x.iter().filter_map(|x| x.as_str()).map(String::from).collect();
-            }
-            if let Some(x) = t.get("exclude").and_then(|x| x.as_array()) {
-                cfg.exclude = x.iter().filter_map(|x| x.as_str()).map(String::from).collect();
-            }
-            if let Some(x) = t.get("no_exclude_tests").and_then(|x| x.as_bool()) {
-                cfg.no_exclude_tests = Some(x);
-            }
+    if let Ok(text) = std::fs::read_to_string(root.join("muta.toml"))
+        && let Ok(v) = text.parse::<toml::Value>()
+    {
+        let t = &v;
+        if let Some(x) = t.get("paths_to_mutate").and_then(|x| x.as_array()) {
+            cfg.paths_to_mutate = x
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(String::from)
+                .collect();
+        }
+        if let Some(x) = t.get("tests").and_then(|x| x.as_array()) {
+            cfg.tests = x
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(String::from)
+                .collect();
+        }
+        if let Some(x) = t.get("python").and_then(|x| x.as_str()) {
+            cfg.python = Some(String::from(x));
+        }
+        if let Some(x) = t.get("timeout").and_then(|x| x.as_integer()) {
+            cfg.timeout = Some(x as u64);
+        }
+        if let Some(x) = t.get("jobs").and_then(|x| x.as_integer()) {
+            cfg.jobs = Some(x as usize);
+        }
+        if let Some(x) = t.get("operators").and_then(|x| x.as_array()) {
+            cfg.operators = x
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(String::from)
+                .collect();
+        }
+        if let Some(x) = t.get("exclude").and_then(|x| x.as_array()) {
+            cfg.exclude = x
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(String::from)
+                .collect();
+        }
+        if let Some(x) = t.get("no_exclude_tests").and_then(|x| x.as_bool()) {
+            cfg.no_exclude_tests = Some(x);
         }
     }
 
@@ -256,7 +294,9 @@ fn load_config(root: &Path) -> Config {
                         "jobs" | "concurrency" => cfg.jobs = v.parse().ok(),
                         "operators" => cfg.operators = split_list(v),
                         "exclude" => cfg.exclude = split_list(v),
-                        "no_exclude_tests" => cfg.no_exclude_tests = Some(v == "1" || v.eq_ignore_ascii_case("true")),
+                        "no_exclude_tests" => {
+                            cfg.no_exclude_tests = Some(v == "1" || v.eq_ignore_ascii_case("true"))
+                        }
                         // mutmut's `runner` (e.g. "python -m pytest -x -q") is
                         // honoured for its tests_dir semantics only; muta always
                         // drives pytest itself, so the runner binary is ignored.
@@ -268,34 +308,49 @@ fn load_config(root: &Path) -> Config {
     }
 
     // 3. pyproject.toml [tool.muta].
-    if let Ok(text) = std::fs::read_to_string(root.join("pyproject.toml")) {
-        if let Ok(v) = text.parse::<toml::Value>() {
-            if let Some(t) = v.get("tool").and_then(|t| t.get("muta")) {
-                if let Some(x) = t.get("paths_to_mutate").and_then(|x| x.as_array()) {
-                    cfg.paths_to_mutate = x.iter().filter_map(|x| x.as_str()).map(String::from).collect();
-                }
-                if let Some(x) = t.get("tests").and_then(|x| x.as_array()) {
-                    cfg.tests = x.iter().filter_map(|x| x.as_str()).map(String::from).collect();
-                }
-                if let Some(x) = t.get("python").and_then(|x| x.as_str()) {
-                    cfg.python = Some(String::from(x));
-                }
-                if let Some(x) = t.get("timeout").and_then(|x| x.as_integer()) {
-                    cfg.timeout = Some(x as u64);
-                }
-                if let Some(x) = t.get("jobs").and_then(|x| x.as_integer()) {
-                    cfg.jobs = Some(x as usize);
-                }
-                if let Some(x) = t.get("operators").and_then(|x| x.as_array()) {
-                    cfg.operators = x.iter().filter_map(|x| x.as_str()).map(String::from).collect();
-                }
-                if let Some(x) = t.get("exclude").and_then(|x| x.as_array()) {
-                    cfg.exclude = x.iter().filter_map(|x| x.as_str()).map(String::from).collect();
-                }
-                if let Some(x) = t.get("no_exclude_tests").and_then(|x| x.as_bool()) {
-                    cfg.no_exclude_tests = Some(x);
-                }
-            }
+    if let Ok(text) = std::fs::read_to_string(root.join("pyproject.toml"))
+        && let Ok(v) = text.parse::<toml::Value>()
+        && let Some(t) = v.get("tool").and_then(|t| t.get("muta"))
+    {
+        if let Some(x) = t.get("paths_to_mutate").and_then(|x| x.as_array()) {
+            cfg.paths_to_mutate = x
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(String::from)
+                .collect();
+        }
+        if let Some(x) = t.get("tests").and_then(|x| x.as_array()) {
+            cfg.tests = x
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(String::from)
+                .collect();
+        }
+        if let Some(x) = t.get("python").and_then(|x| x.as_str()) {
+            cfg.python = Some(String::from(x));
+        }
+        if let Some(x) = t.get("timeout").and_then(|x| x.as_integer()) {
+            cfg.timeout = Some(x as u64);
+        }
+        if let Some(x) = t.get("jobs").and_then(|x| x.as_integer()) {
+            cfg.jobs = Some(x as usize);
+        }
+        if let Some(x) = t.get("operators").and_then(|x| x.as_array()) {
+            cfg.operators = x
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(String::from)
+                .collect();
+        }
+        if let Some(x) = t.get("exclude").and_then(|x| x.as_array()) {
+            cfg.exclude = x
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(String::from)
+                .collect();
+        }
+        if let Some(x) = t.get("no_exclude_tests").and_then(|x| x.as_bool()) {
+            cfg.no_exclude_tests = Some(x);
         }
     }
 
@@ -335,7 +390,9 @@ fn resolve_sources(
             let path = root.join(p);
             if path.is_dir() {
                 for entry in WalkDir::new(&path).into_iter().filter_map(|e| e.ok()) {
-                    if entry.file_type().is_file() && entry.path().extension().map(|x| x == "py").unwrap_or(false) {
+                    if entry.file_type().is_file()
+                        && entry.path().extension().map(|x| x == "py").unwrap_or(false)
+                    {
                         out.push(entry.path().to_path_buf());
                     }
                 }
@@ -372,14 +429,17 @@ fn main() -> Result<()> {
         Cmd::Mutants => {
             let mut total = 0usize;
             let mut all: Vec<Mutant> = Vec::new();
-            for (_, sf) in &sources {
+            for sf in sources.values() {
                 let ms = muta_engine::mutate::collect_mutants(sf, &operators)?;
                 total += ms.len();
                 all.extend(ms);
             }
             all.sort_by_key(|m| (m.path.to_string(), m.line, m.col));
             for m in &all {
-                println!("{}:{}:{} {:?} {:?}..{:?}", m.path, m.line, m.col, m.operator, m.start, m.end);
+                println!(
+                    "{}:{}:{} {:?} {:?}..{:?}",
+                    m.path, m.line, m.col, m.operator, m.start, m.end
+                );
             }
             eprintln!("{} mutants across {} files", total, sources.len());
             Ok(())
@@ -388,7 +448,11 @@ fn main() -> Result<()> {
             let path = root.join(".muta").join("report.json");
             let bytes = std::fs::read(&path).context("no report found; run `muta run` first")?;
             let report: serde_json::Value = serde_json::from_slice(&bytes)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            if cli.json_only {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_report_table(&report);
+            }
             Ok(())
         }
         Cmd::Run => run(&cli, &root, &operators, test_args, jobs, &sources),
@@ -406,7 +470,7 @@ fn run(
     let t0 = Instant::now();
     // 1. Generate mutants (AST parse once per file).
     let mut mutants: Vec<Mutant> = Vec::new();
-    for (_, sf) in sources {
+    for sf in sources.values() {
         let ms = muta_engine::mutate::collect_mutants(sf, operators)?;
         mutants.extend(ms);
     }
@@ -421,7 +485,7 @@ fn run(
 
     // 2. Cache lookup.
     let mut cache = if cli.no_cache {
-        Cache::open(root, &test_args)
+        Cache::disabled()
     } else {
         Cache::open(root, &test_args)
     };
@@ -455,7 +519,10 @@ fn run(
 
     // 3. Run mutants.
     // Locate the pytest plugin dir: explicit flag > next to exe > source tree.
-    let exe_dir = std::env::current_exe()?.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let exe_dir = std::env::current_exe()?
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
     let hook_dir = cli.hook_dir.clone().unwrap_or_else(|| {
         [
             exe_dir.join("hook"),
@@ -467,7 +534,10 @@ fn run(
         .unwrap_or_else(|| exe_dir.join("hook"))
     });
     if !hook_dir.join("muta_plugin.py").exists() {
-        anyhow::bail!("muta_plugin.py not found in {:?}; pass --hook-dir <path>", hook_dir);
+        anyhow::bail!(
+            "muta_plugin.py not found in {:?}; pass --hook-dir <path>",
+            hook_dir
+        );
     }
     let hook_dir = hook_dir.canonicalize().unwrap_or(hook_dir);
     let cfg = RunConfig {
@@ -516,12 +586,28 @@ fn run(
     cache.flush()?;
 
     // 5. Report.
-    let killed = outcomes.iter().filter(|o| o.verdict == TestVerdict::Killed).count();
-    let survived = outcomes.iter().filter(|o| o.verdict == TestVerdict::Survived).count();
-    let timeout = outcomes.iter().filter(|o| o.verdict == TestVerdict::Timeout).count();
-    let error = outcomes.iter().filter(|o| o.verdict == TestVerdict::Error).count();
+    let killed = outcomes
+        .iter()
+        .filter(|o| o.verdict == TestVerdict::Killed)
+        .count();
+    let survived = outcomes
+        .iter()
+        .filter(|o| o.verdict == TestVerdict::Survived)
+        .count();
+    let timeout = outcomes
+        .iter()
+        .filter(|o| o.verdict == TestVerdict::Timeout)
+        .count();
+    let error = outcomes
+        .iter()
+        .filter(|o| o.verdict == TestVerdict::Error)
+        .count();
     let total = outcomes.len();
-    let score = if total == 0 { 0.0 } else { (killed + error + timeout) as f64 / total as f64 };
+    let score = if total == 0 {
+        0.0
+    } else {
+        (killed + error + timeout) as f64 / total as f64
+    };
 
     let report = serde_json::json!({
         "total": total,
@@ -543,19 +629,72 @@ fn run(
         std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
     }
     std::fs::create_dir_all(root.join(".muta"))?;
-    std::fs::write(root.join(".muta").join("report.json"), serde_json::to_vec_pretty(&report)?)?;
+    std::fs::write(
+        root.join(".muta").join("report.json"),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
 
-    println!("muta: {total} mutants, score {score:.4}");
-    println!("  killed {killed}, survived {survived}, timeout {timeout}, error {error}");
-    println!("  gen {:.2}s, run {:.2}s, total {:.2}s", gen_elapsed.as_secs_f64(), run_elapsed.as_secs_f64(), t0.elapsed().as_secs_f64());
-    if survived > 0 {
-        println!("  survivors:");
-        for o in outcomes.iter().filter(|o| o.verdict == TestVerdict::Survived).take(20) {
-            println!("    {}:{}:{} {:?}", o.path, o.line, o.col, o.operator);
+    print_report_table(&report);
+    Ok(())
+}
+
+/// Human-readable mutation report table, shared by `run` and `report`.
+fn print_report_table(report: &serde_json::Value) {
+    let get = |k: &str| report[k].as_u64().unwrap_or(0) as usize;
+    let total = get("total");
+    let killed = get("killed");
+    let survived = get("survived");
+    let timeout = get("timeout");
+    let error = get("error");
+    let score = report["score"].as_f64().unwrap_or(0.0);
+    let gen_secs = report["gen_secs"].as_f64().unwrap_or(0.0);
+    let run_secs = report["run_secs"].as_f64().unwrap_or(0.0);
+    let elapsed = report["elapsed_secs"].as_f64().unwrap_or(0.0);
+    let pct = |n: usize| {
+        if total == 0 {
+            0.0
+        } else {
+            n as f64 * 100.0 / total as f64
         }
-        if survived > 20 {
-            println!("    ... and {} more", survived - 20);
+    };
+    println!();
+    println!("  muta mutation report");
+    println!("  {}", "-".repeat(46));
+    println!("  {:<10} {:>6} {:>8}", "verdict", "count", "share");
+    println!("  {:<10} {:>6} {:>7.1}%", "killed", killed, pct(killed));
+    println!(
+        "  {:<10} {:>6} {:>7.1}%",
+        "survived",
+        survived,
+        pct(survived)
+    );
+    println!("  {:<10} {:>6} {:>7.1}%", "timeout", timeout, pct(timeout));
+    println!("  {:<10} {:>6} {:>7.1}%", "error", error, pct(error));
+    println!("  {}", "-".repeat(46));
+    println!("  score {:.2}% ({total} mutants)", score * 100.0);
+    println!(
+        "  gen {:.2}s  run {:.2}s  total {:.2}s",
+        gen_secs, run_secs, elapsed
+    );
+    let survivors = report["survivors"].as_array();
+    if let Some(survivors) = survivors.filter(|s| !s.is_empty()) {
+        println!();
+        println!("  survivors (mutants your tests did not kill):");
+        println!("  {:<28} {:>5} {:>5}  operator", "location", "line", "col");
+        for o in survivors.iter().take(20) {
+            println!(
+                "  {:<28} {:>5} {:>5}  {}",
+                o["path"].as_str().unwrap_or("?"),
+                o["line"].as_u64().unwrap_or(0),
+                o["col"].as_u64().unwrap_or(0),
+                o["operator"].as_str().unwrap_or("?"),
+            );
+        }
+        if survivors.len() > 20 {
+            println!(
+                "  ... and {} more (see .muta/report.json)",
+                survivors.len() - 20
+            );
         }
     }
-    Ok(())
 }

@@ -154,7 +154,6 @@ fn dotted_import(n: Node<'_>, src: &[u8]) -> Option<String> {
     }
 }
 
-
 /// Scan a function body: local defs (nested), called names, qualified refs.
 fn scan_function(src: &[u8], fbody: Node<'_>, tf: &mut TestFn) {
     let mut stack = vec![fbody];
@@ -162,41 +161,40 @@ fn scan_function(src: &[u8], fbody: Node<'_>, tf: &mut TestFn) {
     while let Some(n) = stack.pop() {
         match n.kind() {
             "function_definition" => {
-                if let Some(nn) = n.child_by_field_name("name") {
-                    if let Some(name) = text(src, nn) {
-                        if seen_defs.insert(name.to_string()) {
-                            tf.local_defs.insert(name.to_string(), name.to_string());
-                        }
-                    }
+                if let Some(nn) = n.child_by_field_name("name")
+                    && let Some(name) = text(src, nn)
+                    && seen_defs.insert(name.to_string())
+                {
+                    tf.local_defs.insert(name.to_string(), name.to_string());
                 }
                 // still walk into the body for calls
             }
             "call" => {
-                if let Some(fname) = n.named_child(0) {
-                    if let Some(d) = dotted(fname, src) {
-                        match d.rfind('.') {
-                            // qualified call (pkg.mod.fn / obj.method): the
-                            // target module is reachable through imports; the
-                            // canary proves execution at runtime.
-                            Some(i) => {
-                                tf.qualified.push(d[..i].to_string());
-                                // the final segment may still be a local name
-                                // (e.g. `math.floor` vs helper `floor`)
-                                let last = &d[i + 1..];
-                                if tf.local_defs.contains_key(last) {
-                                    tf.callees.push(last.to_string());
-                                }
+                if let Some(fname) = n.named_child(0)
+                    && let Some(d) = dotted(fname, src)
+                {
+                    match d.rfind('.') {
+                        // qualified call (pkg.mod.fn / obj.method): the
+                        // target module is reachable through imports; the
+                        // canary proves execution at runtime.
+                        Some(i) => {
+                            tf.qualified.push(d[..i].to_string());
+                            // the final segment may still be a local name
+                            // (e.g. `math.floor` vs helper `floor`)
+                            let last = &d[i + 1..];
+                            if tf.local_defs.contains_key(last) {
+                                tf.callees.push(last.to_string());
                             }
-                            // bare name: local def (module-level helper) or
-                            // external (builtin / imported name). Imported
-                            // names are recorded as qualified-ish targets so
-                            // reachability can tie them to the module.
-                            None => {
-                                if tf.local_defs.contains_key(&d) {
-                                    tf.callees.push(d);
-                                } else {
-                                    tf.external.push(d);
-                                }
+                        }
+                        // bare name: local def (module-level helper) or
+                        // external (builtin / imported name). Imported
+                        // names are recorded as qualified-ish targets so
+                        // reachability can tie them to the module.
+                        None => {
+                            if tf.local_defs.contains_key(&d) {
+                                tf.callees.push(d);
+                            } else {
+                                tf.external.push(d);
                             }
                         }
                     }
@@ -236,7 +234,11 @@ pub fn plan_direct(
             if p.extension().map(|x| x != "py").unwrap_or(true) {
                 continue;
             }
-            let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let name = p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
             let is_test = name.starts_with("test_") || name.ends_with("_test.py");
             if !is_test {
                 continue;
@@ -268,7 +270,11 @@ pub fn plan_direct(
             if !p.is_file() || p.extension().map(|x| x != "py").unwrap_or(true) {
                 continue;
             }
-            let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy().to_string();
+            let rel = p
+                .strip_prefix(root)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .to_string();
             match std::fs::read(p) {
                 Ok(bytes) => {
                     test_files.push((rel.clone(), SourceFile::new(rel.clone(), bytes)));
@@ -292,7 +298,11 @@ pub fn plan_direct(
     }
     test_files.sort_by(|a, b| a.0.cmp(&b.0));
     if std::env::var("MUTA_DEBUG").is_ok() {
-        eprintln!("[muta] plan_direct: root={} test_files={:?}", root.display(), test_files.iter().map(|(r, _)| r).collect::<Vec<_>>());
+        eprintln!(
+            "[muta] plan_direct: root={} test_files={:?}",
+            root.display(),
+            test_files.iter().map(|(r, _)| r).collect::<Vec<_>>()
+        );
     }
 
     // 2. (module import graphs are derived from test-file imports below;
@@ -301,7 +311,9 @@ pub fn plan_direct(
     // 3. scan test files
     let mut test_infos: HashMap<String, TestFileInfo> = HashMap::new();
     for (rel, sf) in &test_files {
-        let Some(tree) = parse(&sf.bytes) else { continue };
+        let Some(tree) = parse(&sf.bytes) else {
+            continue;
+        };
         let root = tree.root_node();
         let mut info = TestFileInfo {
             functions: Vec::new(),
@@ -316,11 +328,11 @@ pub fn plan_direct(
                     // `import a.b.c` binds local name `c` to module a.b.c
                     let mut c2 = child.walk();
                     for imp in child.named_children(&mut c2) {
-                        if let Some(dn) = imp.named_child(0) {
-                            if let Some(full) = dotted_import(dn, &sf.bytes) {
-                                let local = full.rsplit('.').next().unwrap_or(&full).to_string();
-                                info.imports.insert(local, full);
-                            }
+                        if let Some(dn) = imp.named_child(0)
+                            && let Some(full) = dotted_import(dn, &sf.bytes)
+                        {
+                            let local = full.rsplit('.').next().unwrap_or(&full).to_string();
+                            info.imports.insert(local, full);
                         }
                     }
                 }
@@ -329,7 +341,9 @@ pub fn plan_direct(
                     let mut w = child.walk();
                     let mut parts = child.named_children(&mut w);
                     let modname = match parts.next() {
-                        Some(m) if m.kind() == "dotted_name" => text(&sf.bytes, m).map(|s| s.to_string()),
+                        Some(m) if m.kind() == "dotted_name" => {
+                            text(&sf.bytes, m).map(|s| s.to_string())
+                        }
                         _ => None,
                     };
                     let Some(modname) = modname else { continue };
@@ -337,9 +351,12 @@ pub fn plan_direct(
                         if imp.kind() != "dotted_name" {
                             continue;
                         }
-                        let Some(full) = dotted_import(imp, &sf.bytes) else { continue };
+                        let Some(full) = dotted_import(imp, &sf.bytes) else {
+                            continue;
+                        };
                         let local = full.rsplit('.').next().unwrap_or(&full).to_string();
-                        info.from_imports.insert(local.clone(), (modname.clone(), full));
+                        info.from_imports
+                            .insert(local.clone(), (modname.clone(), full));
                         // The test body references the LOCAL binding name;
                         // resolve it against the test module namespace at run
                         // time (the mutated module is imported under its real
@@ -351,7 +368,9 @@ pub fn plan_direct(
                         Some(n) => n,
                         None => continue,
                     };
-                    let Some(name) = text(&sf.bytes, name_node) else { continue };
+                    let Some(name) = text(&sf.bytes, name_node) else {
+                        continue;
+                    };
                     if !name.starts_with("test") {
                         continue;
                     }
@@ -424,11 +443,11 @@ pub fn plan_direct(
             for child in root.children(&mut c) {
                 if child.kind() == "import_from_statement" {
                     // relative import => package test, fall back
-                    if let Some(m) = child.named_child(0) {
-                        if m.kind() == "relative_import" {
-                            ok = false;
-                            break;
-                        }
+                    if let Some(m) = child.named_child(0)
+                        && m.kind() == "relative_import"
+                    {
+                        ok = false;
+                        break;
                     }
                 }
             }
@@ -471,7 +490,6 @@ pub fn plan_direct(
     Ok(plans)
 }
 
-
 /// Does a planned test function statically reach a definition inside the
 /// mutated module? Used by the runner to decide per-mutant directability:
 /// the mutant's line must be inside a function that the test can call.
@@ -499,13 +517,13 @@ pub fn mutant_line_is_reachable(
         if child.kind() == "function_definition" {
             let s = child.start_byte();
             let e = child.end_byte();
-            if mutant_line >= line_of(&sf.bytes, s) && mutant_line <= line_of(&sf.bytes, e) {
-                if let Some(nn) = child.child_by_field_name("name") {
-                    if let Some(name) = text(&sf.bytes, nn) {
-                        enclosing = Some((name.to_string(), s, e));
-                        break;
-                    }
-                }
+            if mutant_line >= line_of(&sf.bytes, s)
+                && mutant_line <= line_of(&sf.bytes, e)
+                && let Some(nn) = child.child_by_field_name("name")
+                && let Some(name) = text(&sf.bytes, nn)
+            {
+                enclosing = Some((name.to_string(), s, e));
+                break;
             }
         }
     }
@@ -529,7 +547,9 @@ pub fn mutant_line_is_reachable(
                 Some(n) => n,
                 None => continue,
             };
-            let Some(name) = text(&ts.bytes, name_node) else { continue };
+            let Some(name) = text(&ts.bytes, name_node) else {
+                continue;
+            };
             if !name.starts_with("test") {
                 continue;
             }
@@ -558,18 +578,18 @@ pub fn mutant_line_is_reachable(
                     if ch.kind() != "function_definition" {
                         continue;
                     }
-                    if let Some(nn) = ch.child_by_field_name("name") {
-                        if text(&ts.bytes, nn) == Some(callee.as_str()) {
-                            let mut sub = TestFn {
-                                name: callee.clone(),
-                                local_defs: HashMap::new(),
-                                callees: Vec::new(),
-                                external: Vec::new(),
-                                qualified: Vec::new(),
-                            };
-                            scan_function(&ts.bytes, ch, &mut sub);
-                            work.extend(sub.callees);
-                        }
+                    if let Some(nn) = ch.child_by_field_name("name")
+                        && text(&ts.bytes, nn) == Some(callee.as_str())
+                    {
+                        let mut sub = TestFn {
+                            name: callee.clone(),
+                            local_defs: HashMap::new(),
+                            callees: Vec::new(),
+                            external: Vec::new(),
+                            qualified: Vec::new(),
+                        };
+                        scan_function(&ts.bytes, ch, &mut sub);
+                        work.extend(sub.callees);
                     }
                 }
             }
@@ -601,13 +621,13 @@ fn mutant_line_via_import(
         if child.kind() == "function_definition" {
             let s = child.start_byte();
             let e = child.end_byte();
-            if mutant_line >= line_of(&sf.bytes, s) && mutant_line <= line_of(&sf.bytes, e) {
-                if let Some(nn) = child.child_by_field_name("name") {
-                    if let Some(name) = text(&sf.bytes, nn) {
-                        enclosing = Some(name.to_string());
-                        break;
-                    }
-                }
+            if mutant_line >= line_of(&sf.bytes, s)
+                && mutant_line <= line_of(&sf.bytes, e)
+                && let Some(nn) = child.child_by_field_name("name")
+                && let Some(name) = text(&sf.bytes, nn)
+            {
+                enclosing = Some(name.to_string());
+                break;
             }
         }
     }
@@ -651,12 +671,11 @@ fn mutant_line_via_import(
                 "import_statement" => {
                     let mut w = child.walk();
                     for imp in child.named_children(&mut w) {
-                        if let Some(dn) = imp.named_child(0) {
-                            if let Some(full) = dotted_import(dn, &ts.bytes) {
-                                if full == plan.module_name {
-                                    return true;
-                                }
-                            }
+                        if let Some(dn) = imp.named_child(0)
+                            && let Some(full) = dotted_import(dn, &ts.bytes)
+                            && full == plan.module_name
+                        {
+                            return true;
                         }
                     }
                 }
@@ -689,10 +708,10 @@ fn find_test_file<'a>(
         return Some(Cow::Borrowed(sf));
     }
     let p = root.join(rel);
-    if p.is_file() {
-        if let Ok(bytes) = std::fs::read(&p) {
-            return Some(Cow::Owned(SourceFile::new(rel.to_string(), bytes)));
-        }
+    if p.is_file()
+        && let Ok(bytes) = std::fs::read(&p)
+    {
+        return Some(Cow::Owned(SourceFile::new(rel.to_string(), bytes)));
     }
     None
 }
@@ -711,7 +730,11 @@ pub fn plan_for_mutants(
 ) -> HashMap<u64, DirectPlan> {
     let plans = plan_direct(root, sources).unwrap_or_default();
     if std::env::var("MUTA_DEBUG").is_ok() {
-        eprintln!("[muta] plan_direct: {} module plans; keys: {:?}", plans.len(), plans.keys().collect::<Vec<_>>());
+        eprintln!(
+            "[muta] plan_direct: {} module plans; keys: {:?}",
+            plans.len(),
+            plans.keys().collect::<Vec<_>>()
+        );
     }
     let mut out = HashMap::new();
     for m in mutants {

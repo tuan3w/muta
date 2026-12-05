@@ -102,7 +102,10 @@ pub struct Runner {
 
 impl Runner {
     pub fn new(root: impl Into<PathBuf>, cfg: RunConfig) -> Self {
-        Self { cfg, root: root.into() }
+        Self {
+            cfg,
+            root: root.into(),
+        }
     }
 
     pub fn cfg(&self) -> &RunConfig {
@@ -110,7 +113,11 @@ impl Runner {
     }
 
     /// Run all mutants, batched and parallel.
-    pub fn run(&self, mutants: &[Mutant], files: &HashMap<Arc<str>, SourceFile>) -> Result<Vec<MutantOutcome>> {
+    pub fn run(
+        &self,
+        mutants: &[Mutant],
+        files: &HashMap<Arc<str>, SourceFile>,
+    ) -> Result<Vec<MutantOutcome>> {
         // Syntax-error skip: a mutant whose mutated source does not parse can
         // never be imported; its verdict is a deterministic ERROR without
         // running anything (the pytest path would only pay collection cost to
@@ -124,7 +131,10 @@ impl Runner {
         let (runnable, broken): (Vec<&Mutant>, Vec<&Mutant>) =
             mutants.iter().partition(|m| !syntax_broken.contains(&m.id));
         if !broken.is_empty() && std::env::var("MUTA_DEBUG").is_ok() {
-            eprintln!("[muta] syntax-error skip: {} mutant(s) -> ERROR without running", broken.len());
+            eprintln!(
+                "[muta] syntax-error skip: {} mutant(s) -> ERROR without running",
+                broken.len()
+            );
         }
         let broken_outcomes: Vec<MutantOutcome> = broken
             .iter()
@@ -152,7 +162,12 @@ impl Runner {
             HashMap::new()
         };
         if std::env::var("MUTA_DEBUG").is_ok() {
-            eprintln!("[muta] direct-exec planned {}/{} mutants (direct_exec={})", plans.len(), mutants.len(), self.cfg.direct_exec);
+            eprintln!(
+                "[muta] direct-exec planned {}/{} mutants (direct_exec={})",
+                plans.len(),
+                mutants.len(),
+                self.cfg.direct_exec
+            );
         }
         let batches: Vec<&[Mutant]> = mutants.chunks(self.cfg.batch_size.max(1)).collect();
         let pool = rayon::ThreadPoolBuilder::new()
@@ -201,10 +216,8 @@ impl Runner {
             // just collection + execution with purged import state.
             Ok(self.run_worker_mode(batch, plans))
         } else {
-            let outcomes: Vec<MutantOutcome> = batch
-                .par_iter()
-                .map(|m| self.run_single(m))
-                .collect();
+            let outcomes: Vec<MutantOutcome> =
+                batch.par_iter().map(|m| self.run_single(m)).collect();
             Ok(outcomes)
         }
     }
@@ -213,11 +226,15 @@ impl Runner {
     /// re-running `pytest.main` in a loop with fresh import state. Planned
     /// mutants are sent as direct-exec requests first (canary-guarded).
     ///
-    /// Each worker runs in its own thread: it writes all its requests 
-    /// upfront (pipelined) and reads responses as they arrive. Workers 
-    /// thus run truly concurrently — the previous sequential 
+    /// Each worker runs in its own thread: it writes all its requests
+    /// upfront (pipelined) and reads responses as they arrive. Workers
+    /// thus run truly concurrently — the previous sequential
     /// send-wait-recv per worker serialised everything.
-    fn run_worker_mode(&self, mutants: &[Mutant], plans: &HashMap<u64, crate::plan::DirectPlan>) -> Vec<MutantOutcome> {
+    fn run_worker_mode(
+        &self,
+        mutants: &[Mutant],
+        plans: &HashMap<u64, crate::plan::DirectPlan>,
+    ) -> Vec<MutantOutcome> {
         if mutants.is_empty() {
             return Vec::new();
         }
@@ -236,7 +253,8 @@ impl Runner {
         for _spec in specs.iter() {
             let env = self.worker_env();
             let mut cmd = Command::new(&self.cfg.python);
-            cmd.arg("-c").arg(WORKER_SCRIPT)
+            cmd.arg("-c")
+                .arg(WORKER_SCRIPT)
                 .arg(&self.root)
                 .arg(&self.cfg.hook_dir);
             cmd.current_dir(&self.root);
@@ -256,20 +274,23 @@ impl Runner {
         let mut join_handles = Vec::with_capacity(specs.len());
         // We need per-worker result slots; use a channel to avoid unsafe.
         let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<MutantOutcome>, bool)>();
-        for (idx, (spec, hchild)) in specs.iter().copied().zip(children.into_iter()).enumerate() {
+        for (idx, (spec, hchild)) in specs.iter().copied().zip(children).enumerate() {
             let spec_owned: Vec<Mutant> = spec.to_vec();
             let mut child = match hchild {
                 Some(c) => c,
                 None => {
-                    let outs: Vec<MutantOutcome> = spec.iter().map(|m| MutantOutcome {
-                        mutant_id: m.id,
-                        path: m.path.to_string(),
-                        line: m.line,
-                        col: m.col,
-                        operator: format!("{:?}", m.operator),
-                        verdict: TestVerdict::Error,
-                        detail: "worker spawn failed".into(),
-                    }).collect();
+                    let outs: Vec<MutantOutcome> = spec
+                        .iter()
+                        .map(|m| MutantOutcome {
+                            mutant_id: m.id,
+                            path: m.path.to_string(),
+                            line: m.line,
+                            col: m.col,
+                            operator: format!("{:?}", m.operator),
+                            verdict: TestVerdict::Error,
+                            detail: "worker spawn failed".into(),
+                        })
+                        .collect();
                     let _ = tx.send((idx, outs, false));
                     continue;
                 }
@@ -278,16 +299,16 @@ impl Runner {
             let timeout_secs = cfg.timeout_secs;
             let plans = std::sync::Arc::clone(&plans_ref);
             let handle = std::thread::spawn(move || {
-                let (out, timed_out) = worker_batch_standalone(
-                    &spec_owned, &mut child, timeout_secs, &plans,
-                );
+                let (out, timed_out) =
+                    worker_batch_standalone(&spec_owned, &mut child, timeout_secs, &plans);
                 let _ = tx.send((idx, out, timed_out));
             });
             join_handles.push(handle);
         }
         drop(tx);
         // Collect results in any order, then sort by worker index.
-        let mut by_idx: Vec<Option<(Vec<MutantOutcome>, bool)>> = (0..specs.len()).map(|_| None).collect();
+        let mut by_idx: Vec<Option<(Vec<MutantOutcome>, bool)>> =
+            (0..specs.len()).map(|_| None).collect();
         for (idx, out, timed_out) in rx.iter() {
             by_idx[idx] = Some((out, timed_out));
         }
@@ -295,7 +316,7 @@ impl Runner {
             let _ = h.join();
         }
         let mut outcomes = Vec::with_capacity(mutants.len());
-        for (spec, slot) in specs.iter().zip(by_idx.into_iter()) {
+        for (spec, slot) in specs.iter().zip(by_idx) {
             match slot {
                 Some((mut out, timed_out)) => {
                     if timed_out {
@@ -333,8 +354,14 @@ impl Runner {
     fn worker_env(&self) -> Vec<(String, String)> {
         let mut env = vec![
             ("MUTA_ROOT".to_string(), self.root.display().to_string()),
-            ("MUTA_TEST_ARGS".to_string(), self.cfg.test_args.join("\u{1}")),
-            ("MUTA_TIMEOUT".to_string(), self.cfg.timeout_secs.to_string()),
+            (
+                "MUTA_TEST_ARGS".to_string(),
+                self.cfg.test_args.join("\u{1}"),
+            ),
+            (
+                "MUTA_TIMEOUT".to_string(),
+                self.cfg.timeout_secs.to_string(),
+            ),
         ];
         if std::env::var("MUTA_WORKER_DEBUG").is_ok() {
             env.push(("MUTA_WORKER_DEBUG".to_string(), "1".to_string()));
@@ -354,8 +381,7 @@ impl Runner {
     }
 }
 
-
-/// Standalone worker batch driver: writes all requests for one worker 
+/// Standalone worker batch driver: writes all requests for one worker
 /// upfront (pipelined), then collects responses. Runs in its own thread.
 fn worker_batch_standalone(
     batch: &[Mutant],
@@ -376,7 +402,13 @@ fn worker_batch_standalone(
     let mut stdin = match child.stdin.take() {
         Some(s) => s,
         None => {
-            return (batch.iter().map(|m| err_outcome(m, "worker stdin missing".into())).collect(), false);
+            return (
+                batch
+                    .iter()
+                    .map(|m| err_outcome(m, "worker stdin missing".into()))
+                    .collect(),
+                false,
+            );
         }
     };
     // stdout: one response line per mutant, read on a dedicated thread.
@@ -410,7 +442,8 @@ fn worker_batch_standalone(
     }
     let start = std::time::Instant::now();
     let per_mutant = std::time::Duration::from_secs(timeout_secs.saturating_mul(4) + 30);
-    let budget = std::time::Duration::from_secs(timeout_secs.saturating_mul(batch.len() as u64) + 60);
+    let budget =
+        std::time::Duration::from_secs(timeout_secs.saturating_mul(batch.len() as u64) + 60);
     // Build all request lines first.
     let mut req_lines: Vec<String> = Vec::with_capacity(batch.len());
     for m in batch {
@@ -433,7 +466,13 @@ fn worker_batch_standalone(
                     base64(mods.as_bytes())
                 )
             }
-            None => format!("{}:{}:{}:{}\n", m.start, m.end, base64(&m.replacement), m.path),
+            None => format!(
+                "{}:{}:{}:{}\n",
+                m.start,
+                m.end,
+                base64(&m.replacement),
+                m.path
+            ),
         };
         req_lines.push(line);
     }
@@ -469,7 +508,10 @@ fn worker_batch_standalone(
                     timed_out = true;
                 } else {
                     let detail = format!("worker stalled: {e}");
-                    let pos = batch.iter().position(|x| x.id == m.id).unwrap_or(batch.len());
+                    let pos = batch
+                        .iter()
+                        .position(|x| x.id == m.id)
+                        .unwrap_or(batch.len());
                     for rest in &batch[pos..] {
                         out.push(err_outcome(rest, detail.clone()));
                     }
@@ -482,10 +524,14 @@ fn worker_batch_standalone(
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
-    if std::env::var("MUTA_DEBUG").is_ok() {
-        if let Ok(s) = rx.recv_timeout(std::time::Duration::from_millis(200)) {
-            eprintln!("[muta] worker stderr ({:.2?}): {}", start.elapsed(), &s[..s.len().min(500)]);
-        }
+    if std::env::var("MUTA_DEBUG").is_ok()
+        && let Ok(s) = rx.recv_timeout(std::time::Duration::from_millis(200))
+    {
+        eprintln!(
+            "[muta] worker stderr ({:.2?}): {}",
+            start.elapsed(),
+            &s[..s.len().min(500)]
+        );
     }
     (out, timed_out)
 }
@@ -791,11 +837,16 @@ while True:
 "#;
 
 impl Runner {
-
     fn run_single(&self, m: &Mutant) -> MutantOutcome {
         let env = build_env(&self.root, &self.cfg.hook_dir, m);
         let mut cmd = Command::new(&self.cfg.python);
-        cmd.arg("-m").arg("pytest").arg("-p").arg("muta_plugin").arg("-p").arg("no:unraisableexception").arg("--capture=no");
+        cmd.arg("-m")
+            .arg("pytest")
+            .arg("-p")
+            .arg("muta_plugin")
+            .arg("-p")
+            .arg("no:unraisableexception")
+            .arg("--capture=no");
         cmd.args(&self.cfg.test_args);
         cmd.current_dir(&self.root);
         cmd.envs(env);
@@ -812,14 +863,19 @@ impl Runner {
                     operator: format!("{:?}", m.operator),
                     verdict: TestVerdict::Error,
                     detail: format!("spawn failed: {e}"),
-                }
+                };
             }
         };
 
         let verdict = wait_with_timeout(child, self.cfg.timeout_secs);
         let (code, detail) = verdict;
         if std::env::var("MUTA_DEBUG").is_ok() {
-            eprintln!("[muta] mutant {} exit={:?} detail={}", m.id, code, &detail[..detail.len().min(200)]);
+            eprintln!(
+                "[muta] mutant {} exit={:?} detail={}",
+                m.id,
+                code,
+                &detail[..detail.len().min(200)]
+            );
         }
         let v = match code {
             Some(0) => TestVerdict::Survived,
@@ -866,7 +922,7 @@ fn build_env(root: &Path, hook_dir: &Path, m: &Mutant) -> Vec<(String, String)> 
 
 fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b = [
             chunk[0],
@@ -876,8 +932,16 @@ fn base64(data: &[u8]) -> String {
         let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
         out.push(T[((n >> 18) & 63) as usize] as char);
         out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }

@@ -53,6 +53,9 @@ impl Operator {
     ];
 }
 
+/// A mutation candidate before line/col annotation: (start, end, replacement, operator).
+type RawMutant = (usize, usize, Vec<u8>, Operator);
+
 /// One mutation candidate: a byte-range replacement in `path`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mutant {
@@ -138,36 +141,43 @@ fn visit<'tree>(
     let src = &sf.bytes[..];
     match node.kind() {
         "binary_operator" => {
-            if enabled(ops, Operator::Arithmetic) || enabled(ops, Operator::Boolean) {
-                if let Some(muts) = arithmetic_variants(src, node, ops) {
-                    push_all(out, id, &sf.path, muts);
-                }
+            if (enabled(ops, Operator::Arithmetic) || enabled(ops, Operator::Boolean))
+                && let Some(muts) = arithmetic_variants(src, node, ops)
+            {
+                push_all(out, id, &sf.path, muts);
             }
         }
         "comparison_operator" => {
-            if enabled(ops, Operator::Comparison) {
-                if let Some(muts) = comparison_variants(src, node, ops) {
-                    push_all(out, id, &sf.path, muts);
-                }
+            if enabled(ops, Operator::Comparison)
+                && let Some(muts) = comparison_variants(src, node, ops)
+            {
+                push_all(out, id, &sf.path, muts);
             }
         }
         "boolean_operator" => {
-            if enabled(ops, Operator::Boolean) {
-                if let Some(m) = boolean_variant(src, node) {
-                    push(out, id, &sf.path, m);
-                }
+            if enabled(ops, Operator::Boolean)
+                && let Some(m) = boolean_variant(src, node)
+            {
+                push(out, id, &sf.path, m);
             }
         }
         "integer" | "float" => {
-            if enabled(ops, Operator::NumberLiteral) {
-                if let Some(m) = number_literal_variant(src, node) {
-                    push(out, id, &sf.path, m);
-                }
+            if enabled(ops, Operator::NumberLiteral)
+                && let Some(m) = number_literal_variant(src, node)
+            {
+                push(out, id, &sf.path, m);
             }
         }
         "true" => {
             if enabled(ops, Operator::Boolean) {
-                push_raw(out, id, &sf.path, node, Operator::Boolean, b"False".to_vec());
+                push_raw(
+                    out,
+                    id,
+                    &sf.path,
+                    node,
+                    Operator::Boolean,
+                    b"False".to_vec(),
+                );
             }
         }
         "false" => {
@@ -182,10 +192,10 @@ fn visit<'tree>(
             }
         }
         "call" => {
-            if enabled(ops, Operator::CallReturn) {
-                if let Some(m) = call_return_variant(src, node) {
-                    push(out, id, &sf.path, m);
-                }
+            if enabled(ops, Operator::CallReturn)
+                && let Some(m) = call_return_variant(src, node)
+            {
+                push(out, id, &sf.path, m);
             }
         }
         "decorator" => {
@@ -200,36 +210,39 @@ fn visit<'tree>(
         }
         "conditional_expression" => {}
         "if_statement" | "while_statement" => {
-            if enabled(ops, Operator::ConditionNegation) {
-                if let Some(m) = condition_negation(src, node, ops) {
-                    push(out, id, &sf.path, m);
-                }
+            if enabled(ops, Operator::ConditionNegation)
+                && let Some(m) = condition_negation(src, node, ops)
+            {
+                push(out, id, &sf.path, m);
             }
         }
         "return_statement" => {
-            if enabled(ops, Operator::ReturnValue) {
-                if let Some(child) = node.named_child(1).or_else(|| node.child_by_field_name("value")) {
-                    let (s, e) = (child.start_byte(), child.end_byte());
-                    out.push(Mutant {
-                        id: next_id(id),
-                        path: sf.path.clone(),
-                        start: s,
-                        end: e,
-                        replacement: b"None".to_vec(),
-                        operator: Operator::ReturnValue,
-                        line: 0,
-                        col: 0,
-                    });
-                }
+            if enabled(ops, Operator::ReturnValue)
+                && let Some(child) = node
+                    .named_child(1)
+                    .or_else(|| node.child_by_field_name("value"))
+            {
+                let (s, e) = (child.start_byte(), child.end_byte());
+                out.push(Mutant {
+                    id: next_id(id),
+                    path: sf.path.clone(),
+                    start: s,
+                    end: e,
+                    replacement: b"None".to_vec(),
+                    operator: Operator::ReturnValue,
+                    line: 0,
+                    col: 0,
+                });
             }
         }
         "subscript" => {
-            if enabled(ops, Operator::OffByOne) {
-                if let Some(idx) = node.named_child(1).or_else(|| node.child_by_field_name("subscript")) {
-                    if let Some(m) = off_by_one(src, idx) {
-                        push(out, id, &sf.path, m);
-                    }
-                }
+            if enabled(ops, Operator::OffByOne)
+                && let Some(idx) = node
+                    .named_child(1)
+                    .or_else(|| node.child_by_field_name("subscript"))
+                && let Some(m) = off_by_one(src, idx)
+            {
+                push(out, id, &sf.path, m);
             }
         }
         "assignment" => {
@@ -238,17 +251,15 @@ fn visit<'tree>(
             }
         }
         "augmented_assignment" => {
-            if enabled(ops, Operator::Augmented) {
-                if let Some(muts) = augmented_variant(src, node, ops) {
-                    push_all(out, id, &sf.path, muts);
-                }
+            if enabled(ops, Operator::Augmented)
+                && let Some(muts) = augmented_variant(src, node, ops)
+            {
+                push_all(out, id, &sf.path, muts);
             }
         }
-        "not_operator" => {
-            if enabled(ops, Operator::Boolean) {
-                // `not x` -> just `x` is risky; instead insert `not` is done via
-                // condition negation. Skip.
-            }
+        "not_operator" if enabled(ops, Operator::Boolean) => {
+            // `not x` -> just `x` is risky; instead insert `not` is done via
+            // condition negation. Skip.
         }
         _ => {}
     }
@@ -284,7 +295,7 @@ fn push_raw(
     });
 }
 
-fn push(out: &mut Vec<Mutant>, id: &mut u64, path: &Arc<str>, m: (usize, usize, Vec<u8>, Operator)) {
+fn push(out: &mut Vec<Mutant>, id: &mut u64, path: &Arc<str>, m: RawMutant) {
     out.push(Mutant {
         id: next_id(id),
         path: path.clone(),
@@ -297,13 +308,17 @@ fn push(out: &mut Vec<Mutant>, id: &mut u64, path: &Arc<str>, m: (usize, usize, 
     });
 }
 
-fn push_all(out: &mut Vec<Mutant>, id: &mut u64, path: &Arc<str>, muts: Vec<(usize, usize, Vec<u8>, Operator)>) {
+fn push_all(out: &mut Vec<Mutant>, id: &mut u64, path: &Arc<str>, muts: Vec<RawMutant>) {
     for m in muts {
         push(out, id, path, m);
     }
 }
 
-fn arithmetic_variants(src: &[u8], node: tree_sitter::Node<'_>, ops: &[Operator]) -> Option<Vec<(usize, usize, Vec<u8>, Operator)>> {
+fn arithmetic_variants(
+    src: &[u8],
+    node: tree_sitter::Node<'_>,
+    ops: &[Operator],
+) -> Option<Vec<RawMutant>> {
     let op_node = node.child_by_field_name("operator")?;
     let op_text = text(src, op_node);
     let s = op_node.start_byte();
@@ -325,10 +340,19 @@ fn arithmetic_variants(src: &[u8], node: tree_sitter::Node<'_>, ops: &[Operator]
         _ => return None,
     };
     let _ = ops;
-    Some(candidates.iter().map(|c| (s, e, c.to_vec(), Operator::Arithmetic)).collect())
+    Some(
+        candidates
+            .iter()
+            .map(|c| (s, e, c.to_vec(), Operator::Arithmetic))
+            .collect(),
+    )
 }
 
-fn comparison_variants(src: &[u8], node: tree_sitter::Node<'_>, _ops: &[Operator]) -> Option<Vec<(usize, usize, Vec<u8>, Operator)>> {
+fn comparison_variants(
+    src: &[u8],
+    node: tree_sitter::Node<'_>,
+    _ops: &[Operator],
+) -> Option<Vec<RawMutant>> {
     // comparison_operator has no "operator" field; the operator is an anon
     // child between the two operands.
     let op_node = node.children(&mut node.walk()).find(|c| !c.is_named())?;
@@ -344,10 +368,15 @@ fn comparison_variants(src: &[u8], node: tree_sitter::Node<'_>, _ops: &[Operator
         b"!=" => &[b"==".as_slice()],
         _ => return None,
     };
-    Some(candidates.iter().map(|c| (s, e, c.to_vec(), Operator::Comparison)).collect())
+    Some(
+        candidates
+            .iter()
+            .map(|c| (s, e, c.to_vec(), Operator::Comparison))
+            .collect(),
+    )
 }
 
-fn boolean_variant(src: &[u8], node: tree_sitter::Node<'_>) -> Option<(usize, usize, Vec<u8>, Operator)> {
+fn boolean_variant(src: &[u8], node: tree_sitter::Node<'_>) -> Option<RawMutant> {
     let op_node = node.child_by_field_name("operator")?;
     let op_text = text(src, op_node);
     let rep: &[u8] = match op_text {
@@ -355,10 +384,15 @@ fn boolean_variant(src: &[u8], node: tree_sitter::Node<'_>) -> Option<(usize, us
         b"or" => b"and",
         _ => return None,
     };
-    Some((op_node.start_byte(), op_node.end_byte(), rep.to_vec(), Operator::Boolean))
+    Some((
+        op_node.start_byte(),
+        op_node.end_byte(),
+        rep.to_vec(),
+        Operator::Boolean,
+    ))
 }
 
-fn number_literal_variant(src: &[u8], node: tree_sitter::Node<'_>) -> Option<(usize, usize, Vec<u8>, Operator)> {
+fn number_literal_variant(src: &[u8], node: tree_sitter::Node<'_>) -> Option<RawMutant> {
     let t = text(src, node);
     let s = node.start_byte();
     let e = node.end_byte();
@@ -374,29 +408,40 @@ fn number_literal_variant(src: &[u8], node: tree_sitter::Node<'_>) -> Option<(us
         return Some((s, e, b"1".to_vec(), Operator::NumberLiteral));
     }
     // float: try integer truncation
-    if node.kind() == "float" {
-        if t.starts_with(b"0.") {
-            return Some((s, e, b"0".to_vec(), Operator::NumberLiteral));
-        }
+    if node.kind() == "float" && t.starts_with(b"0.") {
+        return Some((s, e, b"0".to_vec(), Operator::NumberLiteral));
     }
     None
 }
 
-fn call_return_variant(src: &[u8], node: tree_sitter::Node<'_>) -> Option<(usize, usize, Vec<u8>, Operator)> {
+fn call_return_variant(src: &[u8], node: tree_sitter::Node<'_>) -> Option<RawMutant> {
     // Replace the whole call with `None`; skip dunder/magic calls and
     // obviously-side-effecting ones is hard statically, keep it simple:
     // skip calls whose function name is a builtin that is commonly relied on
     // for its return in tests is not knowable; mutate and let tests decide.
-    let fname = node.named_child(0).or_else(|| node.child_by_field_name("function"))?;
+    let fname = node
+        .named_child(0)
+        .or_else(|| node.child_by_field_name("function"))?;
     let ftext = text(src, fname);
     if ftext.starts_with(b"__") {
         return None;
     }
-    Some((node.start_byte(), node.end_byte(), b"None".to_vec(), Operator::CallReturn))
+    Some((
+        node.start_byte(),
+        node.end_byte(),
+        b"None".to_vec(),
+        Operator::CallReturn,
+    ))
 }
 
-fn condition_negation(src: &[u8], node: tree_sitter::Node<'_>, _ops: &[Operator]) -> Option<(usize, usize, Vec<u8>, Operator)> {
-    let cond = node.named_child(1).or_else(|| node.child_by_field_name("condition"))?;
+fn condition_negation(
+    src: &[u8],
+    node: tree_sitter::Node<'_>,
+    _ops: &[Operator],
+) -> Option<RawMutant> {
+    let cond = node
+        .named_child(1)
+        .or_else(|| node.child_by_field_name("condition"))?;
     let t = text(src, cond);
     if t.starts_with(b"not ") {
         // `not x` -> `x`
@@ -407,19 +452,23 @@ fn condition_negation(src: &[u8], node: tree_sitter::Node<'_>, _ops: &[Operator]
     let mut rep = b"not (".to_vec();
     rep.extend_from_slice(t);
     rep.push(b')');
-    Some((cond.start_byte(), cond.end_byte(), rep, Operator::ConditionNegation))
+    Some((
+        cond.start_byte(),
+        cond.end_byte(),
+        rep,
+        Operator::ConditionNegation,
+    ))
 }
 
-fn off_by_one(src: &[u8], node: tree_sitter::Node<'_>) -> Option<(usize, usize, Vec<u8>, Operator)> {
+fn off_by_one(src: &[u8], node: tree_sitter::Node<'_>) -> Option<RawMutant> {
     if node.kind() != "integer" {
         return None;
     }
     let t = text(src, node);
-    let parsed = std::str::from_utf8(t).ok().and_then(|s| s.parse::<i64>().ok());
-    let v = match parsed {
-        Some(v) => v,
-        None => return None,
-    };
+    let parsed = std::str::from_utf8(t)
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok());
+    let v = parsed?;
     if v == 0 {
         return None;
     }
@@ -427,7 +476,11 @@ fn off_by_one(src: &[u8], node: tree_sitter::Node<'_>) -> Option<(usize, usize, 
     Some((node.start_byte(), node.end_byte(), rep, Operator::OffByOne))
 }
 
-fn augmented_variant(src: &[u8], node: tree_sitter::Node<'_>, _ops: &[Operator]) -> Option<Vec<(usize, usize, Vec<u8>, Operator)>> {
+fn augmented_variant(
+    src: &[u8],
+    node: tree_sitter::Node<'_>,
+    _ops: &[Operator],
+) -> Option<Vec<RawMutant>> {
     let op_node = node.child_by_field_name("operator")?;
     let op_text = text(src, op_node);
     let s = op_node.start_byte();
@@ -440,7 +493,12 @@ fn augmented_variant(src: &[u8], node: tree_sitter::Node<'_>, _ops: &[Operator])
         b"%=" => &[b"*=".as_slice()],
         _ => return None,
     };
-    Some(candidates.iter().map(|c| (s, e, c.to_vec(), Operator::Augmented)).collect())
+    Some(
+        candidates
+            .iter()
+            .map(|c| (s, e, c.to_vec(), Operator::Augmented))
+            .collect(),
+    )
 }
 
 /// Parse a file and collect mutants in one step (used by CLI).
