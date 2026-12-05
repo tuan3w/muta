@@ -29,17 +29,17 @@ struct Cli {
     #[arg(long, global = true, default_value = ".")]
     root: PathBuf,
 
-    /// Python interpreter to run tests with.
-    #[arg(long, global = true, default_value = "python3")]
-    python: String,
+    /// Python interpreter to run tests with (default: python3).
+    #[arg(long, global = true)]
+    python: Option<String>,
 
     /// Test directory or file(s) passed to pytest.
     #[arg(long, global = true, num_args = 1..)]
     tests: Vec<String>,
 
-    /// Per-mutant timeout in seconds.
-    #[arg(long, global = true, default_value_t = 30)]
-    timeout: u64,
+    /// Per-mutant timeout in seconds (default: 30).
+    #[arg(long, global = true)]
+    timeout: Option<u64>,
 
     /// Parallel worker jobs.
     #[arg(long, global = true)]
@@ -152,18 +152,215 @@ fn collect_python_files(root: &Path, exclude: &[String], exclude_tests: bool) ->
     Ok(out)
 }
 
+/// Project configuration, resolved from (lowest to highest precedence):
+/// built-in defaults < muta.toml < setup.cfg [mutmut]/[muta] <
+/// pyproject.toml [tool.muta] < CLI flags.
+///
+/// setup.cfg compatibility: mutmut's `[mutmut]` section keys are read with
+/// mutmut's names (paths_to_mutate, tests_dir, runner, python) so an existing
+/// mutmut config works with muta unchanged; `[muta]` keys take precedence
+/// over `[mutmut]` when both exist.
+#[derive(Default, Clone)]
+struct Config {
+    paths_to_mutate: Vec<String>,
+    tests: Vec<String>,
+    python: Option<String>,
+    timeout: Option<u64>,
+    jobs: Option<usize>,
+    operators: Vec<String>,
+    exclude: Vec<String>,
+    no_exclude_tests: Option<bool>,
+}
+
+/// Minimal RFC 822-style parser for setup.cfg (the format mutmut uses).
+fn parse_setup_cfg(text: &str) -> std::collections::BTreeMap<String, Vec<(String, String)>> {
+    let mut sections: std::collections::BTreeMap<String, Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            current = Some(line[1..line.len() - 1].trim().to_string());
+            sections.entry(current.clone().unwrap()).or_default();
+            continue;
+        }
+        if let Some(sec) = &current {
+            if let Some((k, v)) = line.split_once('=') {
+                sections
+                    .get_mut(sec)
+                    .unwrap()
+                    .push((k.trim().to_string(), v.trim().to_string()));
+            }
+        }
+    }
+    sections
+}
+
+/// Split a mutmut-style value list: newlines and commas are separators
+/// (mutmut uses newline-separated lists in setup.cfg).
+fn split_list(v: &str) -> Vec<String> {
+    v.split([',', '\n'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn load_config(root: &Path) -> Config {
+    let mut cfg = Config::default();
+
+    // 1. muta.toml (Rust-native, toml table at top level)
+    if let Ok(text) = std::fs::read_to_string(root.join("muta.toml")) {
+        if let Ok(v) = text.parse::<toml::Value>() {
+            let t = &v;
+            if let Some(x) = t.get("paths_to_mutate").and_then(|x| x.as_array()) {
+                cfg.paths_to_mutate = x.iter().filter_map(|x| x.as_str()).map(String::from).collect();
+            }
+            if let Some(x) = t.get("tests").and_then(|x| x.as_array()) {
+                cfg.tests = x.iter().filter_map(|x| x.as_str()).map(String::from).collect();
+            }
+            if let Some(x) = t.get("python").and_then(|x| x.as_str()) {
+                cfg.python = Some(String::from(x));
+            }
+            if let Some(x) = t.get("timeout").and_then(|x| x.as_integer()) {
+                cfg.timeout = Some(x as u64);
+            }
+            if let Some(x) = t.get("jobs").and_then(|x| x.as_integer()) {
+                cfg.jobs = Some(x as usize);
+            }
+            if let Some(x) = t.get("operators").and_then(|x| x.as_array()) {
+                cfg.operators = x.iter().filter_map(|x| x.as_str()).map(String::from).collect();
+            }
+            if let Some(x) = t.get("exclude").and_then(|x| x.as_array()) {
+                cfg.exclude = x.iter().filter_map(|x| x.as_str()).map(String::from).collect();
+            }
+            if let Some(x) = t.get("no_exclude_tests").and_then(|x| x.as_bool()) {
+                cfg.no_exclude_tests = Some(x);
+            }
+        }
+    }
+
+    // 2. setup.cfg: [mutmut] first (compat), then [muta] overrides.
+    if let Ok(text) = std::fs::read_to_string(root.join("setup.cfg")) {
+        let sections = parse_setup_cfg(&text);
+        for sec in ["mutmut", "muta"] {
+            if let Some(pairs) = sections.get(sec) {
+                for (k, v) in pairs {
+                    match k.as_str() {
+                        "paths_to_mutate" | "paths" => cfg.paths_to_mutate = split_list(v),
+                        "tests_dir" | "tests" => cfg.tests = split_list(v),
+                        "python" => cfg.python = Some(v.clone()),
+                        "timeout" => cfg.timeout = v.parse().ok(),
+                        "jobs" | "concurrency" => cfg.jobs = v.parse().ok(),
+                        "operators" => cfg.operators = split_list(v),
+                        "exclude" => cfg.exclude = split_list(v),
+                        "no_exclude_tests" => cfg.no_exclude_tests = Some(v == "1" || v.eq_ignore_ascii_case("true")),
+                        // mutmut's `runner` (e.g. "python -m pytest -x -q") is
+                        // honoured for its tests_dir semantics only; muta always
+                        // drives pytest itself, so the runner binary is ignored.
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. pyproject.toml [tool.muta].
+    if let Ok(text) = std::fs::read_to_string(root.join("pyproject.toml")) {
+        if let Ok(v) = text.parse::<toml::Value>() {
+            if let Some(t) = v.get("tool").and_then(|t| t.get("muta")) {
+                if let Some(x) = t.get("paths_to_mutate").and_then(|x| x.as_array()) {
+                    cfg.paths_to_mutate = x.iter().filter_map(|x| x.as_str()).map(String::from).collect();
+                }
+                if let Some(x) = t.get("tests").and_then(|x| x.as_array()) {
+                    cfg.tests = x.iter().filter_map(|x| x.as_str()).map(String::from).collect();
+                }
+                if let Some(x) = t.get("python").and_then(|x| x.as_str()) {
+                    cfg.python = Some(String::from(x));
+                }
+                if let Some(x) = t.get("timeout").and_then(|x| x.as_integer()) {
+                    cfg.timeout = Some(x as u64);
+                }
+                if let Some(x) = t.get("jobs").and_then(|x| x.as_integer()) {
+                    cfg.jobs = Some(x as usize);
+                }
+                if let Some(x) = t.get("operators").and_then(|x| x.as_array()) {
+                    cfg.operators = x.iter().filter_map(|x| x.as_str()).map(String::from).collect();
+                }
+                if let Some(x) = t.get("exclude").and_then(|x| x.as_array()) {
+                    cfg.exclude = x.iter().filter_map(|x| x.as_str()).map(String::from).collect();
+                }
+                if let Some(x) = t.get("no_exclude_tests").and_then(|x| x.as_bool()) {
+                    cfg.no_exclude_tests = Some(x);
+                }
+            }
+        }
+    }
+
+    cfg
+}
+
+/// Resolve the effective test args: CLI flags > config > default.
+fn resolve_tests(cli_tests: &[String], cfg: &Config) -> Vec<String> {
+    if !cli_tests.is_empty() {
+        return cli_tests.to_vec();
+    }
+    if !cfg.tests.is_empty() {
+        return cfg.tests.clone();
+    }
+    vec!["tests".to_string(), "-q".to_string()]
+}
+
+/// Resolve source files: explicit --exclude/paths from CLI+config, or scan.
+/// `paths_to_mutate` (mutmut compat): when set, ONLY those paths are mutated
+/// (mutmut semantics), overriding the whole-tree scan.
+fn resolve_sources(
+    root: &Path,
+    cli_exclude: &[String],
+    cli_no_exclude_tests: bool,
+    cfg: &Config,
+) -> Result<Vec<PathBuf>> {
+    let mut exclude: Vec<String> = cfg.exclude.clone();
+    exclude.extend(cli_exclude.iter().cloned());
+    // collect_python_files' third param is `exclude_tests` (true = skip test
+    // files); the CLI/config flag is `no_exclude_tests` (true = include them).
+    // Invert here.
+    let exclude_tests = !(cfg.no_exclude_tests.unwrap_or(false) || cli_no_exclude_tests);
+    if !cfg.paths_to_mutate.is_empty() {
+        // mutmut paths_to_mutate: explicit file/dir list, nothing else scanned.
+        let mut out = Vec::new();
+        for p in &cfg.paths_to_mutate {
+            let path = root.join(p);
+            if path.is_dir() {
+                for entry in WalkDir::new(&path).into_iter().filter_map(|e| e.ok()) {
+                    if entry.file_type().is_file() && entry.path().extension().map(|x| x == "py").unwrap_or(false) {
+                        out.push(entry.path().to_path_buf());
+                    }
+                }
+            } else if path.is_file() {
+                out.push(path);
+            }
+        }
+        return Ok(out);
+    }
+    collect_python_files(root, &exclude, exclude_tests)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let root = cli.root.canonicalize()?;
-    let operators = parse_operators(&cli.operators)?;
-    let test_args = if cli.tests.is_empty() {
-        vec!["tests".to_string(), "-q".to_string()]
+    let cfg = load_config(&root);
+    let operators = if cli.operators.is_empty() {
+        parse_operators(&cfg.operators)?
     } else {
-        cli.tests.clone()
+        parse_operators(&cli.operators)?
     };
-    let jobs = cli.jobs.unwrap_or_else(num_cpus::get);
+    let test_args = resolve_tests(&cli.tests, &cfg);
+    let jobs = cli.jobs.or(cfg.jobs).unwrap_or_else(num_cpus::get);
 
-    let files = collect_python_files(&root, &cli.exclude, !cli.no_exclude_tests)?;
+    let files = resolve_sources(&root, &cli.exclude, cli.no_exclude_tests, &cfg)?;
     let mut sources: HashMap<Arc<str>, SourceFile> = HashMap::new();
     for p in &files {
         let rel = p.strip_prefix(&root)?.to_string_lossy().to_string();
@@ -275,8 +472,8 @@ fn run(
     let hook_dir = hook_dir.canonicalize().unwrap_or(hook_dir);
     let cfg = RunConfig {
         test_args: test_args.clone(),
-        python: cli.python.clone(),
-        timeout_secs: cli.timeout,
+        python: cli.python.clone().unwrap_or_else(|| "python3".to_string()),
+        timeout_secs: cli.timeout.unwrap_or(30),
         batch_size: usize::MAX,
         jobs,
         worker_mode: !cli.no_worker,
