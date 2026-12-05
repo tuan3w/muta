@@ -62,6 +62,13 @@ struct Cli {
     /// Include test files in mutation (default: exclude them).
     #[arg(long, global = true)]
     no_exclude_tests: bool,
+    /// One fresh pytest subprocess per mutant (legacy mode; worker mode is
+    /// the default and much faster).
+    #[arg(long, global = true)]
+    no_worker: bool,
+    /// Disable the sound direct-exec fast path (pytest worker for everything).
+    #[arg(long, global = true)]
+    no_direct: bool,
 
     /// Directory containing muta_plugin.py (pytest plugin for mutation).
     #[arg(long, global = true)]
@@ -265,12 +272,15 @@ fn run(
     if !hook_dir.join("muta_plugin.py").exists() {
         anyhow::bail!("muta_plugin.py not found in {:?}; pass --hook-dir <path>", hook_dir);
     }
+    let hook_dir = hook_dir.canonicalize().unwrap_or(hook_dir);
     let cfg = RunConfig {
         test_args: test_args.clone(),
         python: cli.python.clone(),
         timeout_secs: cli.timeout,
-        batch_size: 1,
+        batch_size: usize::MAX,
         jobs,
+        worker_mode: !cli.no_worker,
+        direct_exec: !cli.no_direct,
         hook_dir,
     };
     let runner = Runner::new(root, cfg);
