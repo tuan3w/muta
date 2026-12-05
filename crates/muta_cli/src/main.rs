@@ -441,9 +441,10 @@ fn main() -> Result<()> {
             }
             all.sort_by_key(|m| (m.path.to_string(), m.line, m.col));
             for m in &all {
+                let rep = String::from_utf8_lossy(&m.replacement);
                 println!(
-                    "{}:{}:{} {:?} {:?}..{:?}",
-                    m.path, m.line, m.col, m.operator, m.start, m.end
+                    "{}:{}:{} {:?} {:?}..{:?} -> {:?}",
+                    m.path, m.line, m.col, m.operator, m.start, m.end, rep
                 );
             }
             eprintln!("{} mutants across {} files", total, sources.len());
@@ -478,33 +479,41 @@ fn show(spec: &str, operators: &[Operator], sources: &HashMap<Arc<str>, SourceFi
         .iter()
         .filter(|m| m.line == line && col.map(|c| m.col == c).unwrap_or(true))
         .collect();
-    match matches.len() {
-        0 => {
-            let loc = format!(
-                "{path}:{line}{}",
-                col.map(|c| format!(":{c}")).unwrap_or_default()
+    if matches.is_empty() {
+        let loc = format!(
+            "{path}:{line}{}",
+            col.map(|c| format!(":{c}")).unwrap_or_default()
+        );
+        bail!("no mutant at {loc}")
+    }
+    let orig = String::from_utf8_lossy(&sf.bytes);
+    for (i, m) in matches.iter().enumerate() {
+        if matches.len() > 1 {
+            println!(
+                "--- mutant {}/{}: {}:{}:{} {:?} -> {:?} ---",
+                i + 1,
+                matches.len(),
+                m.path,
+                m.line,
+                m.col,
+                m.operator,
+                String::from_utf8_lossy(&m.replacement)
             );
-            bail!("no mutant at {loc}")
         }
-        1 => {}
-        n => {
-            eprintln!("{n} mutants at {path}:{line}; disambiguate with :col");
-            for m in &matches {
-                eprintln!("  {}:{}:{} {:?}", m.path, m.line, m.col, m.operator);
-            }
-            bail!("ambiguous mutant location");
+        let mutated = sf.apply(m.start, m.end, &m.replacement);
+        let mutated_src = String::from_utf8_lossy(&mutated);
+        if matches.len() == 1 {
+            println!(
+                "{}:{}:{}  {:?}  bytes {}..{}",
+                m.path, m.line, m.col, m.operator, m.start, m.end
+            );
+            println!();
+        }
+        print_diff(&orig, &mutated_src);
+        if i + 1 < matches.len() {
+            println!();
         }
     }
-    let m = matches[0];
-    let mutated = sf.apply(m.start, m.end, &m.replacement);
-    let orig = String::from_utf8_lossy(&sf.bytes);
-    let mutated_src = String::from_utf8_lossy(&mutated);
-    println!(
-        "{}:{}:{}  {:?}  bytes {}..{}",
-        m.path, m.line, m.col, m.operator, m.start, m.end
-    );
-    println!();
-    print_diff(&orig, &mutated_src);
     Ok(())
 }
 
