@@ -295,6 +295,46 @@ fn relative_hook_dir_works() {
     std::fs::remove_dir_all(&dest).ok();
 }
 
+/// REGRESSION (condition-negation body bug, dev-workload r1): the
+/// ConditionNegation operator must negate the CONDITION of an if/while, not
+/// the body. Previously named_child(1) selected the consequence, producing
+/// `not (return x)` -> syntax error -> every such mutant verdicted Error (and
+/// errors inflate the score). Proof: a project whose only killable mutations
+/// are condition negations must produce zero errors and a high kill rate.
+#[test]
+fn condition_negation_negates_condition_not_body() {
+    require_pytest();
+    let p = Proj::new(&[
+        (
+            "calc.py",
+            "def classify(n):\n    if n < 0:\n        return -1\n    if n > 0:\n        return 1\n    return 0\n",
+        ),
+        (
+            "test_calc.py",
+            "from calc import classify\n\ndef test_negative():\n    assert classify(-5) == -1\n\ndef test_positive():\n    assert classify(5) == 1\n\ndef test_zero():\n    assert classify(0) == 0\n",
+        ),
+    ]);
+    let rep = p.run(&[
+        "--no-cache",
+        "--jobs",
+        "1",
+        "--operators",
+        "condition-negation",
+    ]);
+    assert_eq!(
+        rep["error"].as_u64().unwrap(),
+        0,
+        "condition negation produced unparseable mutants"
+    );
+    let total = rep["total"].as_u64().unwrap();
+    assert!(total >= 2, "expected condition mutants, got {total}");
+    assert_eq!(
+        rep["killed"].as_u64().unwrap(),
+        total,
+        "negated conditions must be killed by the tests"
+    );
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) {
     std::fs::create_dir_all(dst).unwrap();
     for entry in walkdir::WalkDir::new(src)
