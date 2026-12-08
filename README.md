@@ -127,6 +127,8 @@ muta report --json-only                             # raw JSON instead of table
 
 Test files are excluded from mutation by default (they are the oracle, and pytest's assertion-rewriting hook bypasses the mutation loader). Use `--no-exclude-tests` to include them deliberately.
 
+`--timeout` (also `timeout` in the config file) is a hard per-mutant limit, 30s by default. A mutant that exceeds it is verdicted `timeout`, its worker is killed and replaced, and the mutants queued behind it carry on. The same goes for a worker that dies (crash, `os._exit`, OOM kill): only the mutant it was running is marked `error`, with the exit status in its detail. The pytest plugin is embedded in the binary; `--hook-dir` is only for developing the plugin.
+
 ## Watching a run (humans and agents)
 
 A long run is never a black box. Every `muta run` records what it is doing under `.muta/run/`, so anything, including an agent that did not start the run, can ask at any moment.

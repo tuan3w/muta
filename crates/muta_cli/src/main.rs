@@ -77,7 +77,8 @@ struct Cli {
     #[arg(long, global = true)]
     no_direct: bool,
 
-    /// Directory containing muta_plugin.py (pytest plugin for mutation).
+    /// Use this directory's muta_plugin.py instead of the one embedded in the
+    /// binary (for developing the plugin).
     #[arg(long, global = true)]
     hook_dir: Option<PathBuf>,
 
@@ -419,7 +420,10 @@ fn resolve_sources(
         for p in &cfg.paths_to_mutate {
             let path = root.join(p);
             if path.is_dir() {
-                for entry in WalkDir::new(&path).into_iter().filter_map(|e| e.ok()) {
+                let walker = WalkDir::new(&path)
+                    .into_iter()
+                    .filter_entry(|e| e.file_name() != ".muta");
+                for entry in walker.filter_map(|e| e.ok()) {
                     if entry.file_type().is_file()
                         && entry.path().extension().map(|x| x == "py").unwrap_or(false)
                     {
@@ -436,7 +440,7 @@ fn resolve_sources(
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     let root = cli.root.canonicalize()?;
     // Read-only inspection commands need neither config nor a source scan.
     match &cli.cmd {
@@ -447,6 +451,8 @@ fn main() -> Result<()> {
         _ => {}
     }
     let cfg = load_config(&root);
+    // The documented `timeout` config key was parsed but never used.
+    cli.timeout = cli.timeout.or(cfg.timeout);
     let operators = if cli.operators.is_empty() {
         parse_operators(&cfg.operators)?
     } else {
@@ -593,6 +599,21 @@ fn print_diff(orig: &str, mutated: &str) {
     }
 }
 
+/// The pytest plugin that applies a mutation on import, embedded at build time.
+const PLUGIN_SRC: &str = include_str!("../hook/muta_plugin.py");
+
+/// Write the embedded plugin to `<root>/.muta/hook/` (skipped by the source
+/// scan) and return that directory for PYTHONPATH.
+fn install_plugin(root: &Path) -> Result<PathBuf> {
+    let dir = root.join(".muta").join("hook");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join("muta_plugin.py");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(PLUGIN_SRC) {
+        std::fs::write(&path, PLUGIN_SRC).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(dir)
+}
+
 fn run(
     cli: &Cli,
     root: &Path,
@@ -673,29 +694,19 @@ fn run_inner(
     );
 
     // 3. Run mutants.
-    // Locate the pytest plugin dir: explicit flag > next to exe > source tree.
-    let exe_dir = std::env::current_exe()?
-        .parent()
-        .unwrap_or(Path::new("."))
-        .to_path_buf();
-    let hook_dir = cli.hook_dir.clone().unwrap_or_else(|| {
-        [
-            exe_dir.join("hook"),
-            exe_dir.clone(),
-            exe_dir.join("..").join("hook"),
-            PathBuf::from("hook"),
-        ]
-        .into_iter()
-        .find(|p| p.join("muta_plugin.py").exists())
-        .unwrap_or_else(|| exe_dir.join("hook"))
-    });
-    if !hook_dir.join("muta_plugin.py").exists() {
-        anyhow::bail!(
-            "muta_plugin.py not found in {:?}; pass --hook-dir <path>",
-            hook_dir
-        );
-    }
-    let hook_dir = hook_dir.canonicalize().unwrap_or(hook_dir);
+    // The pytest plugin ships inside the binary, so it can never be missing
+    // or out of step with the engine (a stale plugin next to a newer binary
+    // once meant mutations silently not applying). --hook-dir overrides it,
+    // for developing the plugin itself.
+    let hook_dir = match &cli.hook_dir {
+        Some(d) => {
+            if !d.join("muta_plugin.py").exists() {
+                anyhow::bail!("muta_plugin.py not found in {d:?}");
+            }
+            d.canonicalize().unwrap_or_else(|_| d.clone())
+        }
+        None => install_plugin(root)?,
+    };
     let cfg = RunConfig {
         test_args: test_args.clone(),
         python: cli.python.clone().unwrap_or_else(|| "python3".to_string()),

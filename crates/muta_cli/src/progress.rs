@@ -104,6 +104,8 @@ struct Worker {
     last_progress: Instant,
     last_log: Option<String>,
     log_lines: usize,
+    /// Times the worker process was killed and respawned (timeout or death).
+    restarts: usize,
 }
 
 struct State {
@@ -319,6 +321,7 @@ impl RunObserver {
                 json!({
                     "id": id,
                     "pid": w.pid,
+                    "restarts": w.restarts,
                     "state": if w.running { "running" } else { "exited" },
                     "assigned": w.assigned,
                     "done": w.done,
@@ -529,26 +532,46 @@ impl Observer for RunObserver {
                 worker,
                 pid,
                 assigned,
+                attempt,
                 first,
             } => {
                 let now = Instant::now();
-                self.state.lock().workers.insert(
-                    *worker,
-                    Worker {
-                        pid: *pid,
-                        assigned: *assigned,
-                        done: 0,
-                        running: true,
-                        timed_out: false,
-                        current: first.map(loc),
-                        current_since: now,
-                        last_progress: now,
-                        last_log: None,
-                        log_lines: 0,
-                    },
-                );
+                {
+                    let mut st = self.state.lock();
+                    match st.workers.get_mut(worker) {
+                        // Respawn: same logical worker, new process; keep its
+                        // tallies.
+                        Some(w) if *attempt > 0 => {
+                            w.pid = *pid;
+                            w.running = true;
+                            w.restarts += 1;
+                            w.current = first.map(loc);
+                            w.current_since = now;
+                            w.last_progress = now;
+                        }
+                        _ => {
+                            st.workers.insert(
+                                *worker,
+                                Worker {
+                                    pid: *pid,
+                                    assigned: *assigned,
+                                    done: 0,
+                                    running: true,
+                                    timed_out: false,
+                                    current: first.map(loc),
+                                    current_since: now,
+                                    last_progress: now,
+                                    last_log: None,
+                                    log_lines: 0,
+                                    restarts: 0,
+                                },
+                            );
+                        }
+                    }
+                }
                 self.log_event(json!({
-                    "ev": "worker_start", "worker": worker, "pid": pid, "assigned": assigned,
+                    "ev": "worker_start", "worker": worker, "pid": pid,
+                    "assigned": assigned, "attempt": attempt,
                 }));
             }
             Event::MutantFinished {

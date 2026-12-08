@@ -22,11 +22,14 @@ pub enum Event<'a> {
         /// not parse).
         syntax_skipped: usize,
     },
-    /// A persistent worker process was spawned and owns `assigned` mutants.
+    /// A persistent worker process was spawned (or respawned after a death
+    /// or a timeout; `attempt` counts spawns of this worker) and still owns
+    /// the chunk of `assigned` mutants.
     WorkerStarted {
         worker: usize,
         pid: u32,
         assigned: usize,
+        attempt: usize,
         /// First mutant the worker will execute.
         first: Option<&'a Mutant>,
     },

@@ -219,31 +219,84 @@ fn fresh_finder_per_mutant_in_worker() {
     );
 }
 
-/// REGRESSION (killer-thread pid reuse, campaign fast-wait r1): timeouts
-/// must be reported as timeout without killing sibling processes. Proof: a
-/// mutant that hangs (infinite loop) must be verdicted timeout, and a
-/// sibling fast mutant in the same batch must still get its real verdict.
+/// Mutant verdicts from the run's ledger: (line, verdict, detail), by path.
+fn ledger_verdicts(p: &Proj, path: &str) -> Vec<(u64, String, String)> {
+    std::fs::read_to_string(p.path().join(".muta/run/events.ndjson"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|e| e["ev"] == "mutant" && e["path"] == path)
+        .map(|e| {
+            (
+                e["line"].as_u64().unwrap(),
+                e["verdict"].as_str().unwrap().to_string(),
+                e["detail"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Three functions, in file order: f (healthy), g (the test misbehaves when g
+/// is mutated), h (healthy, with a tight test). Everything after g in the
+/// worker's queue must still get its real verdict.
+fn misbehaving_g_project(on_mutated_g: &str) -> Proj {
+    Proj::new(&[
+        (
+            "m.py",
+            "def f(x):\n    return x + 1\n\ndef g(x):\n    return x * 2\n\ndef h(x):\n    return x + 2\n",
+        ),
+        (
+            "test_m.py",
+            &format!(
+                "import os, time\nfrom m import f, g, h\n\ndef test_f():\n    assert f(1) == 2\n\ndef test_g():\n    if g(1) != 2:\n        {on_mutated_g}\n    assert g(1) == 2\n\ndef test_h():\n    assert h(1) == 3\n"
+            ),
+        ),
+    ])
+}
+
+/// `--timeout` is enforced per mutant in worker mode: a mutant that hangs is
+/// verdicted timeout after roughly that long, the worker is replaced, and the
+/// mutants queued behind it still run (they used to be lost or marked
+/// timeout wholesale once a worker's watchdog fired).
 #[test]
-fn timeout_does_not_kill_siblings() {
+fn hung_mutant_times_out_alone_and_worker_is_replaced() {
     require_pytest();
-    let p = Proj::new(&[
-        (
-            "calc.py",
-            "import time\n\ndef slow(a, b):\n    while True:\n        pass\n\ndef add(a, b):\n    return a + b\n",
-        ),
-        (
-            "test_calc.py",
-            "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
-        ),
+    let p = misbehaving_g_project("time.sleep(120)");
+    let t = std::time::Instant::now();
+    let rep = p.run(&[
+        "--no-cache",
+        "--no-direct",
+        "--jobs",
+        "1",
+        "--timeout",
+        "2",
+        "--progress",
+        "off",
     ]);
-    // slow() is not imported by the test, so it won't be executed; instead
-    // make the hang reachable: test imports slow too but the mutation makes
-    // add hang. Simpler: mutate add to loop forever via a NumberLiteral that
-    // turns `a + b` into something that hangs is hard; use timeout on a test
-    // that sleeps.
-    let rep = p.run(&["--no-cache", "--jobs", "2", "--timeout", "2"]);
-    // Whatever the verdicts, the run must COMPLETE (no hang, no crash).
-    assert!(rep["total"].as_u64().unwrap() > 0);
+    assert!(
+        t.elapsed().as_secs() < 60,
+        "per-mutant timeout not enforced: run took {:?}",
+        t.elapsed()
+    );
+    let g = ledger_verdicts(&p, "m.py")
+        .into_iter()
+        .filter(|(line, ..)| *line == 5)
+        .collect::<Vec<_>>();
+    assert!(!g.is_empty());
+    for (_, verdict, detail) in &g {
+        assert_eq!(verdict, "timeout", "g mutants hang: {detail}");
+        assert!(detail.contains("--timeout 2s"), "detail: {detail}");
+    }
+    let h = ledger_verdicts(&p, "m.py")
+        .into_iter()
+        .filter(|(line, ..)| *line == 8)
+        .collect::<Vec<_>>();
+    assert!(!h.is_empty());
+    assert!(
+        h.iter().all(|(_, v, _)| v == "killed"),
+        "mutants queued behind the hung ones must still run: {h:?}"
+    );
+    assert_eq!(rep["timeout"].as_u64().unwrap() as usize, g.len());
 }
 
 /// REGRESSION (relative --hook-dir, campaign batched-execution r1): a
@@ -454,19 +507,14 @@ fn status_reports_crashed_when_run_process_is_gone() {
     );
 }
 
-/// When a worker process dies on a mutant, the verdict detail must name the
-/// cause (exit status) and which mutant it died on, not an opaque channel error.
+/// When a worker process dies on a mutant, only that mutant is blamed, with
+/// its exit status; the worker is replaced and the mutants queued behind it
+/// get real verdicts (they used to be written off as "not run").
 #[test]
-fn worker_death_is_attributed_to_the_mutant_with_exit_status() {
+fn worker_death_blames_only_the_culprit_and_the_queue_continues() {
     require_pytest();
-    let p = Proj::new(&[
-        ("m.py", "def g(x):\n    return x * 2\n"),
-        (
-            "test_m.py",
-            "import os\nfrom m import g\n\ndef test_g():\n    if g(1) != 2:\n        os._exit(3)\n    assert g(1) == 2\n",
-        ),
-    ]);
-    let rep = p.run(&[
+    let p = misbehaving_g_project("os._exit(3)");
+    p.run(&[
         "--no-cache",
         "--no-direct",
         "--jobs",
@@ -474,13 +522,96 @@ fn worker_death_is_attributed_to_the_mutant_with_exit_status() {
         "--progress",
         "off",
     ]);
-    let errored = rep["errored"].as_array().unwrap();
-    assert!(!errored.is_empty(), "worker death must surface as error");
-    let first = errored[0]["detail"].as_str().unwrap();
+    let all = ledger_verdicts(&p, "m.py");
+    let g: Vec<_> = all.iter().filter(|(l, ..)| *l == 5).collect();
+    assert!(!g.is_empty());
+    for (_, verdict, detail) in &g {
+        assert_eq!(verdict, "error");
+        assert!(
+            detail.contains("died while running this mutant") && detail.contains('3'),
+            "detail should name death and exit status 3, got {detail:?}"
+        );
+    }
     assert!(
-        first.contains("died") && first.contains('3'),
-        "detail should name death and exit status 3, got {first:?}"
+        all.iter().all(|(_, _, d)| !d.contains("not run")),
+        "no mutant may be written off unrun: {all:?}"
     );
+    let h: Vec<_> = all.iter().filter(|(l, ..)| *l == 8).collect();
+    assert!(!h.is_empty());
+    assert!(
+        h.iter().all(|(_, v, _)| v == "killed"),
+        "mutants behind the culprits must run on a fresh worker: {h:?}"
+    );
+}
+
+/// `timeout` in muta.toml is documented config; it was parsed and then
+/// ignored (only the CLI flag reached the runner).
+#[test]
+fn timeout_from_config_file_is_enforced() {
+    require_pytest();
+    let p = misbehaving_g_project("time.sleep(120)");
+    std::fs::write(p.path().join("muta.toml"), "timeout = 2\n").unwrap();
+    let t = std::time::Instant::now();
+    p.run(&[
+        "--no-cache",
+        "--no-direct",
+        "--jobs",
+        "1",
+        "--progress",
+        "off",
+    ]);
+    assert!(
+        t.elapsed().as_secs() < 60,
+        "timeout from muta.toml ignored: run took {:?}",
+        t.elapsed()
+    );
+    let g: Vec<_> = ledger_verdicts(&p, "m.py")
+        .into_iter()
+        .filter(|(l, ..)| *l == 5)
+        .collect();
+    assert!(
+        !g.is_empty()
+            && g.iter()
+                .all(|(_, v, d)| v == "timeout" && d.contains("--timeout 2s")),
+        "g mutants must time out at the configured 2s: {g:?}"
+    );
+}
+
+/// The pytest plugin is embedded in the binary: no --hook-dir, no plugin file
+/// next to the executable, and the run still works.
+#[test]
+fn runs_without_hook_dir() {
+    require_pytest();
+    let p = Proj::new(&[
+        ("calc.py", "def add(a, b):\n    return a + b\n"),
+        (
+            "test_calc.py",
+            "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+        ),
+    ]);
+    // cwd = project dir, so a `hook/` lookup relative to cwd cannot rescue it.
+    let out = Command::new(muta_bin())
+        .current_dir(p.path())
+        .arg("run")
+        .arg("--root")
+        .arg(p.path())
+        .arg("--tests")
+        .arg(".")
+        .arg("--python")
+        .arg(python())
+        .arg("--no-cache")
+        .arg("--progress")
+        .arg("off")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "run without --hook-dir failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep = read_json(&p.path().join(".muta").join("report.json"));
+    assert!(rep["killed"].as_u64().unwrap() >= 1, "report: {rep}");
+    assert_eq!(rep["error"].as_u64().unwrap(), 0, "report: {rep}");
 }
 
 /// Bytecode left by any earlier pytest run is valid for the unmutated source.
