@@ -914,9 +914,10 @@ def run_pytest(start, end, rep_b64, target):
     import contextlib as _cl
     buf = _io.StringIO()
     t0 = time.time()
-    # Fresh finder per mutant: the module-level one is one-shot (_done) and 
+    # Fresh finder per mutant: the module-level one is one-shot (_done) and
     # would run unmutated code for the 2nd+ mutant in this worker.
-    sys.meta_path.insert(0, muta_plugin._MutatingFinder())
+    finder = muta_plugin._MutatingFinder()
+    sys.meta_path.insert(0, finder)
     try:
         with _cl.redirect_stdout(buf), _cl.redirect_stderr(buf):
             import pytest
@@ -934,9 +935,18 @@ def run_pytest(start, end, rep_b64, target):
         print("ERR mutant exceeded global time budget (%.1fs)" % secs, flush=True)
         return None
     detail = buf.getvalue()
+    status = finder.status()
+    if status == "not-applied":
+        # The target was loaded but the edit never reached the compiler, so
+        # whatever the tests did says nothing about the mutant. Never report
+        # it as survived (or killed).
+        print("ERR " + muta_plugin.NOT_APPLIED, flush=True)
+        return None
     if len(detail) > 2048:
         detail = detail[-2048:]
     detail = detail.replace("\n", " | ").replace("\r", "")
+    if status == "not-loaded":
+        detail = "[" + muta_plugin.NOT_LOADED + "] " + detail
     print("OK %d %s" % (code, detail), flush=True)
     return code
 

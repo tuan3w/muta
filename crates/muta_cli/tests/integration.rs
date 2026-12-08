@@ -482,3 +482,91 @@ fn worker_death_is_attributed_to_the_mutant_with_exit_status() {
         "detail should name death and exit status 3, got {first:?}"
     );
 }
+
+/// Bytecode left by any earlier pytest run is valid for the unmutated source.
+/// If the import machinery prefers it, the mutation is silently never applied
+/// and every mutant "survives" (0% on a suite that kills them all).
+#[test]
+fn stale_bytecode_does_not_hide_mutations() {
+    require_pytest();
+    for extra in [
+        vec!["--no-cache", "--jobs", "1"],
+        vec!["--no-cache", "--jobs", "1", "--no-direct"],
+        vec!["--no-cache", "--no-worker"],
+    ] {
+        let p = Proj::new(&[
+            (
+                "calc.py",
+                "def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n",
+            ),
+            (
+                "test_calc.py",
+                "from calc import add, sub\n\ndef test_add():\n    assert add(2, 3) == 5\n\ndef test_sub():\n    assert sub(5, 3) == 2\n",
+            ),
+        ]);
+        let st = Command::new(python())
+            .args(["-m", "py_compile", "calc.py"])
+            .current_dir(p.path())
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(
+            p.path().join("__pycache__").is_dir(),
+            "precondition: valid bytecode for calc.py exists"
+        );
+        let rep = p.run(&extra);
+        let score = rep["score"].as_f64().unwrap();
+        assert!(
+            score >= 0.9,
+            "stale bytecode hid the mutations with {extra:?}: score={score}"
+        );
+    }
+}
+
+/// A survivor in a module no test ever imports was never exercised. The
+/// verdict stays `survived` (the tests do pass), but the ledger must say the
+/// mutated module was never loaded so nobody reads it as evidence.
+#[test]
+fn survivor_in_never_imported_module_is_marked_unexercised() {
+    require_pytest();
+    let p = Proj::new(&[
+        ("calc.py", "def add(a, b):\n    return a + b\n"),
+        ("unused.py", "def twice(x):\n    return x * 2\n"),
+        (
+            "test_calc.py",
+            "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+        ),
+    ]);
+    let rep = p.run(&[
+        "--no-cache",
+        "--jobs",
+        "1",
+        "--no-direct",
+        "--progress",
+        "off",
+    ]);
+    assert!(
+        rep["survivors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["path"] == "unused.py"),
+        "unused.py mutants must survive"
+    );
+    let ledger = std::fs::read_to_string(p.path().join(".muta/run/events.ndjson")).unwrap();
+    let unexercised = ledger
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|e| e["ev"] == "mutant" && e["path"] == "unused.py")
+        .all(|e| e["detail"].as_str().unwrap().contains("never imported"));
+    assert!(
+        unexercised,
+        "unused.py survivors must be marked never imported"
+    );
+    let calc_marked = ledger
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|e| e["ev"] == "mutant" && e["path"] == "calc.py")
+        .any(|e| e["detail"].as_str().unwrap().contains("never imported"));
+    assert!(!calc_marked, "exercised module must not be marked");
+}
