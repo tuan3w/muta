@@ -8,6 +8,7 @@
 
 pub mod cache;
 pub mod mutate;
+pub mod observe;
 pub mod plan;
 pub mod runner;
 pub mod source;

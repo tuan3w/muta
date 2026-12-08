@@ -3,7 +3,7 @@ members = ["crates/muta_engine", "crates/muta_cli"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/tuan3w/muta"
@@ -38,6 +38,7 @@ tree-sitter = "0.27.2"
 tree-sitter-python = "0.25.0"
 walkdir = "2.5.1"
 toml = "0.8"
+parking_lot = "0.13.0"
 muta_engine = { path = "crates/muta_engine" }
 
 [profile.release]

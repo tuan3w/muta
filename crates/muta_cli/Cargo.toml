@@ -20,6 +20,7 @@ walkdir.workspace = true
 tempfile.workspace = true
 num_cpus.workspace = true
 toml.workspace = true
+parking_lot.workspace = true
 
 [dev-dependencies]
 tree-sitter = { workspace = true }

@@ -12,12 +12,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::mutate::Mutant;
+use crate::observe::{Event, Observer};
 use crate::source::SourceFile;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -98,6 +100,29 @@ pub struct MutantOutcome {
 pub struct Runner {
     cfg: RunConfig,
     root: PathBuf,
+    observer: Option<Arc<dyn Observer>>,
+    /// Monotonic worker id across all batches of one run.
+    next_worker: AtomicUsize,
+}
+
+/// Emit a `MutantFinished` event if anyone is listening.
+fn notify_finished(
+    obs: &Option<Arc<dyn Observer>>,
+    worker: Option<usize>,
+    outcome: &MutantOutcome,
+    ms: u64,
+    direct: bool,
+    next: Option<&Mutant>,
+) {
+    if let Some(o) = obs {
+        o.on_event(&Event::MutantFinished {
+            worker,
+            outcome,
+            ms,
+            direct,
+            next,
+        });
+    }
 }
 
 impl Runner {
@@ -105,7 +130,15 @@ impl Runner {
         Self {
             cfg,
             root: root.into(),
+            observer: None,
+            next_worker: AtomicUsize::new(0),
         }
+    }
+
+    /// Receive progress events while `run` executes.
+    pub fn with_observer(mut self, observer: Arc<dyn Observer>) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     pub fn cfg(&self) -> &RunConfig {
@@ -148,6 +181,9 @@ impl Runner {
                 detail: "syntax error: mutated source does not parse".into(),
             })
             .collect();
+        for o in &broken_outcomes {
+            notify_finished(&self.observer, None, o, 0, false, None);
+        }
         let runnable: Vec<Mutant> = runnable.into_iter().cloned().collect();
         if runnable.is_empty() {
             let mut outcomes = broken_outcomes;
@@ -169,6 +205,14 @@ impl Runner {
                 self.cfg.direct_exec
             );
         }
+        if let Some(obs) = &self.observer {
+            obs.on_event(&Event::Planned {
+                total: mutants.len() + broken_outcomes.len(),
+                direct: plans.len(),
+                pytest: mutants.len() - plans.len(),
+                syntax_skipped: broken_outcomes.len(),
+            });
+        }
         let batches: Vec<&[Mutant]> = mutants.chunks(self.cfg.batch_size.max(1)).collect();
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(self.cfg.jobs)
@@ -185,14 +229,18 @@ impl Runner {
                         eprintln!("batch failed: {e:#}");
                         batch
                             .iter()
-                            .map(|m| MutantOutcome {
-                                mutant_id: m.id,
-                                path: m.path.to_string(),
-                                line: m.line,
-                                col: m.col,
-                                operator: format!("{:?}", m.operator),
-                                verdict: TestVerdict::Error,
-                                detail: format!("batch error: {e}"),
+                            .map(|m| {
+                                let o = MutantOutcome {
+                                    mutant_id: m.id,
+                                    path: m.path.to_string(),
+                                    line: m.line,
+                                    col: m.col,
+                                    operator: format!("{:?}", m.operator),
+                                    verdict: TestVerdict::Error,
+                                    detail: format!("batch error: {e}"),
+                                };
+                                notify_finished(&self.observer, None, &o, 0, false, None);
+                                o
                             })
                             .collect()
                     }
@@ -216,8 +264,22 @@ impl Runner {
             // just collection + execution with purged import state.
             Ok(self.run_worker_mode(batch, plans))
         } else {
-            let outcomes: Vec<MutantOutcome> =
-                batch.par_iter().map(|m| self.run_single(m)).collect();
+            let outcomes: Vec<MutantOutcome> = batch
+                .par_iter()
+                .map(|m| {
+                    let t = std::time::Instant::now();
+                    let o = self.run_single(m);
+                    notify_finished(
+                        &self.observer,
+                        None,
+                        &o,
+                        t.elapsed().as_millis() as u64,
+                        false,
+                        None,
+                    );
+                    o
+                })
+                .collect();
             Ok(outcomes)
         }
     }
@@ -248,6 +310,7 @@ impl Runner {
         let nworkers = self.cfg.jobs.max(1).min(mutants.len()).min(4);
         let chunk = mutants.len().div_ceil(nworkers).max(1);
         let specs: Vec<&[Mutant]> = mutants.chunks(chunk).collect();
+        let worker_base = self.next_worker.fetch_add(specs.len(), Ordering::Relaxed);
         // Spawn all worker processes up front.
         let mut children: Vec<Option<std::process::Child>> = Vec::with_capacity(specs.len());
         for _spec in specs.iter() {
@@ -276,31 +339,51 @@ impl Runner {
         let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<MutantOutcome>, bool)>();
         for (idx, (spec, hchild)) in specs.iter().copied().zip(children).enumerate() {
             let spec_owned: Vec<Mutant> = spec.to_vec();
+            let worker = worker_base + idx;
             let mut child = match hchild {
                 Some(c) => c,
                 None => {
                     let outs: Vec<MutantOutcome> = spec
                         .iter()
-                        .map(|m| MutantOutcome {
-                            mutant_id: m.id,
-                            path: m.path.to_string(),
-                            line: m.line,
-                            col: m.col,
-                            operator: format!("{:?}", m.operator),
-                            verdict: TestVerdict::Error,
-                            detail: "worker spawn failed".into(),
+                        .map(|m| {
+                            let o = MutantOutcome {
+                                mutant_id: m.id,
+                                path: m.path.to_string(),
+                                line: m.line,
+                                col: m.col,
+                                operator: format!("{:?}", m.operator),
+                                verdict: TestVerdict::Error,
+                                detail: "worker spawn failed".into(),
+                            };
+                            notify_finished(&self.observer, Some(worker), &o, 0, false, None);
+                            o
                         })
                         .collect();
                     let _ = tx.send((idx, outs, false));
                     continue;
                 }
             };
+            if let Some(obs) = &self.observer {
+                obs.on_event(&Event::WorkerStarted {
+                    worker,
+                    pid: child.id(),
+                    assigned: spec.len(),
+                    first: spec.first(),
+                });
+            }
             let tx = tx.clone();
             let timeout_secs = cfg.timeout_secs;
             let plans = std::sync::Arc::clone(&plans_ref);
+            let observer = self.observer.clone();
             let handle = std::thread::spawn(move || {
-                let (out, timed_out) =
-                    worker_batch_standalone(&spec_owned, &mut child, timeout_secs, &plans);
+                let (out, timed_out) = worker_batch_standalone(
+                    &spec_owned,
+                    &mut child,
+                    timeout_secs,
+                    &plans,
+                    worker,
+                    &observer,
+                );
                 let _ = tx.send((idx, out, timed_out));
             });
             join_handles.push(handle);
@@ -316,13 +399,14 @@ impl Runner {
             let _ = h.join();
         }
         let mut outcomes = Vec::with_capacity(mutants.len());
-        for (spec, slot) in specs.iter().zip(by_idx) {
+        for (idx, (spec, slot)) in specs.iter().zip(by_idx).enumerate() {
+            let worker = worker_base + idx;
             match slot {
                 Some((mut out, timed_out)) => {
                     if timed_out {
                         for m in out.len()..spec.len() {
                             let mm = &spec[m];
-                            out.push(MutantOutcome {
+                            let o = MutantOutcome {
                                 mutant_id: mm.id,
                                 path: mm.path.to_string(),
                                 line: mm.line,
@@ -330,21 +414,27 @@ impl Runner {
                                 operator: format!("{:?}", mm.operator),
                                 verdict: TestVerdict::Timeout,
                                 detail: "worker watchdog".into(),
-                            });
+                            };
+                            notify_finished(&self.observer, Some(worker), &o, 0, false, None);
+                            out.push(o);
                         }
                     }
                     outcomes.extend(out);
                 }
                 None => {
-                    outcomes.extend(spec.iter().map(|m| MutantOutcome {
-                        mutant_id: m.id,
-                        path: m.path.to_string(),
-                        line: m.line,
-                        col: m.col,
-                        operator: format!("{:?}", m.operator),
-                        verdict: TestVerdict::Error,
-                        detail: "worker thread missing".into(),
-                    }));
+                    for m in spec.iter() {
+                        let o = MutantOutcome {
+                            mutant_id: m.id,
+                            path: m.path.to_string(),
+                            line: m.line,
+                            col: m.col,
+                            operator: format!("{:?}", m.operator),
+                            verdict: TestVerdict::Error,
+                            detail: "worker thread missing".into(),
+                        };
+                        notify_finished(&self.observer, Some(worker), &o, 0, false, None);
+                        outcomes.push(o);
+                    }
                 }
             }
         }
@@ -388,6 +478,8 @@ fn worker_batch_standalone(
     child: &mut std::process::Child,
     timeout_secs: u64,
     plans: &HashMap<u64, crate::plan::DirectPlan>,
+    worker: usize,
+    observer: &Option<Arc<dyn Observer>>,
 ) -> (Vec<MutantOutcome>, bool) {
     use std::io::{BufRead, Write};
     let err_outcome = |m: &Mutant, detail: String| MutantOutcome {
@@ -399,16 +491,29 @@ fn worker_batch_standalone(
         verdict: TestVerdict::Error,
         detail,
     };
+    let finished = |completed: usize, timed_out: bool| {
+        if let Some(o) = observer {
+            o.on_event(&Event::WorkerFinished {
+                worker,
+                completed,
+                assigned: batch.len(),
+                timed_out,
+            });
+        }
+    };
     let mut stdin = match child.stdin.take() {
         Some(s) => s,
         None => {
-            return (
-                batch
-                    .iter()
-                    .map(|m| err_outcome(m, "worker stdin missing".into()))
-                    .collect(),
-                false,
-            );
+            let out: Vec<MutantOutcome> = batch
+                .iter()
+                .map(|m| {
+                    let o = err_outcome(m, "worker stdin missing".into());
+                    notify_finished(observer, Some(worker), &o, 0, false, None);
+                    o
+                })
+                .collect();
+            finished(0, false);
+            return (out, false);
         }
     };
     // stdout: one response line per mutant, read on a dedicated thread.
@@ -431,13 +536,35 @@ fn worker_batch_standalone(
             }
         });
     }
-    // stderr: drained in background, kept for debug output.
+    // stderr: streamed line by line to the observer (tracebacks must be
+    // visible while a worker is hung, not only after it dies), and kept
+    // (bounded) for MUTA_DEBUG output.
     let (tx, rx) = std::sync::mpsc::channel::<String>();
-    if let Some(mut e) = child.stderr.take() {
+    if let Some(e) = child.stderr.take() {
+        let observer = observer.clone();
         std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = std::io::Read::read_to_string(&mut e, &mut s);
-            let _ = tx.send(s);
+            let mut all = String::new();
+            let mut r = std::io::BufReader::new(e);
+            let mut buf: Vec<u8> = Vec::new();
+            loop {
+                buf.clear();
+                match r.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
+                        if let Some(o) = &observer {
+                            o.on_event(&Event::WorkerLog {
+                                worker,
+                                line: line.trim_end_matches(['\n', '\r']),
+                            });
+                        }
+                        if all.len() < 64 * 1024 {
+                            all.push_str(&line);
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(all);
         });
     }
     let start = std::time::Instant::now();
@@ -483,11 +610,14 @@ fn worker_batch_standalone(
             let detail = format!("worker pipe closed: {e}");
             let mut out: Vec<MutantOutcome> = Vec::new();
             for rest in &batch[pos..] {
-                out.push(err_outcome(rest, detail.clone()));
+                let o = err_outcome(rest, detail.clone());
+                notify_finished(observer, Some(worker), &o, 0, false, None);
+                out.push(o);
             }
             drop(stdin);
             let _ = child.kill();
             let _ = child.wait();
+            finished(0, false);
             return (out, false);
         }
     }
@@ -495,7 +625,9 @@ fn worker_batch_standalone(
     // batch budget caps the total wait.
     let mut out = Vec::with_capacity(batch.len());
     let mut timed_out = false;
-    for m in batch {
+    let mut answered = 0usize;
+    let mut last = start;
+    for (i, m) in batch.iter().enumerate() {
         let wait = per_mutant.min(budget.saturating_sub(start.elapsed()));
         if wait.is_zero() {
             timed_out = true;
@@ -507,20 +639,40 @@ fn worker_batch_standalone(
                 if matches!(e, std::sync::mpsc::RecvTimeoutError::Timeout) {
                     timed_out = true;
                 } else {
-                    let detail = format!("worker stalled: {e}");
-                    let pos = batch
-                        .iter()
-                        .position(|x| x.id == m.id)
-                        .unwrap_or(batch.len());
-                    for rest in &batch[pos..] {
-                        out.push(err_outcome(rest, detail.clone()));
+                    // stdout closed: the worker process is gone (crash,
+                    // os._exit, OOM kill). Say so, with its exit status, and
+                    // blame the mutant it was running; the rest never ran.
+                    let status = exit_desc(child);
+                    let culprit = format!("{}:{}:{}", m.path, m.line, m.col);
+                    for (k, rest) in batch[i..].iter().enumerate() {
+                        let detail = if k == 0 {
+                            format!("worker process died while running this mutant ({status})")
+                        } else {
+                            format!("not run: worker died earlier on {culprit} ({status})")
+                        };
+                        let o = err_outcome(rest, detail);
+                        notify_finished(observer, Some(worker), &o, 0, false, None);
+                        out.push(o);
                     }
                 }
                 break;
             }
         };
-        out.push(parse_worker_resp(m, &resp));
+        let o = parse_worker_resp(m, &resp);
+        let now = std::time::Instant::now();
+        notify_finished(
+            observer,
+            Some(worker),
+            &o,
+            now.duration_since(last).as_millis() as u64,
+            plans.contains_key(&m.id),
+            batch.get(i + 1),
+        );
+        last = now;
+        out.push(o);
+        answered += 1;
     }
+    let completed = answered;
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
@@ -533,6 +685,7 @@ fn worker_batch_standalone(
             &s[..s.len().min(500)]
         );
     }
+    finished(completed, timed_out);
     (out, timed_out)
 }
 
@@ -1025,4 +1178,17 @@ pub fn project_fingerprint(root: &Path, test_args: &[String]) -> String {
         a.hash(&mut h);
     }
     format!("{:016x}", h.finish())
+}
+
+/// Human-readable exit status of a worker that closed its stdout. Waits
+/// briefly: the pipe closes slightly before the process is reapable.
+fn exit_desc(child: &mut std::process::Child) -> String {
+    for _ in 0..25 {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.to_string(),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(e) => return format!("exit status unavailable: {e}"),
+        }
+    }
+    "still running but closed its stdout".to_string()
 }

@@ -350,3 +350,135 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
         }
     }
 }
+
+fn read_json(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn muta_json(args: &[&str]) -> serde_json::Value {
+    let out = Command::new(muta_bin()).args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "muta {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// An agent that was not attached to the run must be able to reconstruct what
+/// happened from `.muta/run/`: the final status agrees with the report, and
+/// the ledger holds exactly one verdict line per mutant.
+#[test]
+fn run_leaves_status_and_event_ledger_that_match_the_report() {
+    require_pytest();
+    let p = Proj::new(&[
+        (
+            "calc.py",
+            "def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n",
+        ),
+        (
+            "test_calc.py",
+            "from calc import add, sub\n\ndef test_add():\n    assert add(1, 2) == 3\n\ndef test_sub():\n    assert isinstance(sub(3, 1), int)\n",
+        ),
+    ]);
+    let rep = p.run(&["--no-cache", "--jobs", "2", "--progress", "off"]);
+    let total = rep["total"].as_u64().unwrap();
+    assert!(rep["survived"].as_u64().unwrap() >= 1, "need a survivor");
+
+    let run_dir = p.path().join(".muta").join("run");
+    let status = read_json(&run_dir.join("status.json"));
+    assert_eq!(status["state"], "finished");
+    assert_eq!(status["done"].as_u64().unwrap(), total);
+    assert_eq!(status["total"].as_u64().unwrap(), total);
+    for k in ["killed", "survived", "timeout", "error"] {
+        assert_eq!(status["counts"][k], rep[k], "status count {k} != report");
+    }
+
+    let ledger = std::fs::read_to_string(run_dir.join("events.ndjson")).unwrap();
+    let mutants: Vec<serde_json::Value> = ledger
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|e| e["ev"] == "mutant")
+        .collect();
+    assert_eq!(mutants.len() as u64, total, "one ledger line per mutant");
+    let survived_in_ledger = mutants
+        .iter()
+        .filter(|e| e["verdict"] == "survived")
+        .count();
+    assert_eq!(survived_in_ledger as u64, rep["survived"].as_u64().unwrap());
+
+    // `muta status` reads the same state from a separate process.
+    let via_cli = muta_json(&[
+        "status",
+        "--json-only",
+        "--root",
+        p.path().to_str().unwrap(),
+    ]);
+    assert_eq!(via_cli["state"], "finished");
+}
+
+/// A run killed mid-flight leaves state "running" on disk. `muta status` must
+/// say it crashed rather than report progress that will never advance.
+#[cfg(unix)]
+#[test]
+fn status_reports_crashed_when_run_process_is_gone() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let run_dir = dir.path().join(".muta").join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut dead = Command::new("true").spawn().unwrap();
+    dead.wait().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::write(
+        run_dir.join("status.json"),
+        serde_json::json!({
+            "state": "running", "phase": "run", "pid": dead.id(),
+            "updated_at": now, "total": 10, "done": 4, "workers": [], "warnings": [],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let v = muta_json(&[
+        "status",
+        "--json-only",
+        "--root",
+        dir.path().to_str().unwrap(),
+    ]);
+    assert_eq!(v["state"], "crashed");
+    assert!(
+        v["warnings"].to_string().contains("is gone"),
+        "warnings: {}",
+        v["warnings"]
+    );
+}
+
+/// When a worker process dies on a mutant, the verdict detail must name the
+/// cause (exit status) and which mutant it died on, not an opaque channel error.
+#[test]
+fn worker_death_is_attributed_to_the_mutant_with_exit_status() {
+    require_pytest();
+    let p = Proj::new(&[
+        ("m.py", "def g(x):\n    return x * 2\n"),
+        (
+            "test_m.py",
+            "import os\nfrom m import g\n\ndef test_g():\n    if g(1) != 2:\n        os._exit(3)\n    assert g(1) == 2\n",
+        ),
+    ]);
+    let rep = p.run(&[
+        "--no-cache",
+        "--no-direct",
+        "--jobs",
+        "1",
+        "--progress",
+        "off",
+    ]);
+    let errored = rep["errored"].as_array().unwrap();
+    assert!(!errored.is_empty(), "worker death must surface as error");
+    let first = errored[0]["detail"].as_str().unwrap();
+    assert!(
+        first.contains("died") && first.contains('3'),
+        "detail should name death and exit status 3, got {first:?}"
+    );
+}

@@ -127,6 +127,29 @@ muta report --json-only                             # raw JSON instead of table
 
 Test files are excluded from mutation by default (they are the oracle, and pytest's assertion-rewriting hook bypasses the mutation loader). Use `--no-exclude-tests` to include them deliberately.
 
+## Watching a run (humans and agents)
+
+A long run is never a black box. Every `muta run` records what it is doing under `.muta/run/`, so anything, including an agent that did not start the run, can ask at any moment.
+
+```bash
+muta status                 # phase, done/total, counts, rate/eta, per-worker state, warnings
+muta status --json-only     # same, machine-readable
+muta events --tail 20       # last ledger lines (NDJSON)
+muta events --verdict survived        # every survivor with detail
+muta events --verdict error           # why mutants could not run
+tail -f .muta/run/events.ndjson       # follow live
+```
+
+| File | Contents |
+|------|----------|
+| `.muta/run/status.json` | Snapshot rewritten atomically twice a second: `state` (`running`/`finished`/`failed`), `phase`, `done`/`total`, `counts`, `rate_per_sec`, `eta_secs`, `plan` (direct-exec vs pytest), `workers[]` (pid, `current` mutant and for how long, `idle_secs`, last stderr line), `recent`, `slowest`, `warnings` |
+| `.muta/run/events.ndjson` | Append-only ledger: one line per mutant (`verdict`, `detail`, `ms`, `worker`, `direct`, `cached`) plus `phase`, `plan`, `worker_start`, `worker_end`, `run_start`, `run_end` |
+| `.muta/run/workers/worker-N.log` | Each worker's stderr, written as it happens |
+
+`muta status` does not trust the file blindly: a run recorded as `running` whose process is gone is reported as `crashed`, and a worker that has produced no verdict for longer than `--timeout` (minimum 10s) raises a warning naming the mutant it is stuck on.
+
+`--progress` controls stderr during `run`: `auto` (default; a redrawn line on a terminal, one plain `[muta] run 120/340 …` line every 5s when piped), `json` (one status object per line, starting with `{`), or `off`. The `.muta/run/` files are written regardless.
+
 ## How it works
 
 1. **Parse** — tree-sitter parses each Python file once.

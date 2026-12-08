@@ -19,6 +19,9 @@ use muta_engine::mutate::{Mutant, Operator};
 use muta_engine::runner::{MutantOutcome, RunConfig, Runner, TestVerdict};
 use muta_engine::source::SourceFile;
 
+mod progress;
+use progress::{ProgressMode, RunObserver};
+
 #[derive(Parser)]
 #[command(
     name = "muta",
@@ -85,6 +88,12 @@ struct Cli {
     /// Print the raw JSON report instead of the human-readable table.
     #[arg(long, global = true)]
     json_only: bool,
+
+    /// Live progress on stderr during `run`: auto (redrawn line on a
+    /// terminal, a plain line every few seconds otherwise), json (one status
+    /// object per second), off. State is always written to .muta/run/.
+    #[arg(long, global = true, value_enum, default_value = "auto")]
+    progress: ProgressMode,
 }
 
 #[derive(Subcommand)]
@@ -99,6 +108,22 @@ enum Cmd {
     Show {
         /// Mutant location, e.g. calc.py:12 or calc.py:12:8.
         mutant: String,
+    },
+    /// Show what a run is doing (or did): phase, counts, rate/eta, per-worker
+    /// state, stall warnings. Works from another process while `run` is in
+    /// flight and after it crashed. Use --json-only for machine output.
+    Status,
+    /// Print the run's event ledger (.muta/run/events.ndjson) as NDJSON.
+    Events {
+        /// Only the last N matching lines.
+        #[arg(long, default_value_t = 50)]
+        tail: usize,
+        /// Only mutant events with this verdict (killed|survived|timeout|error).
+        #[arg(long)]
+        verdict: Option<String>,
+        /// Only events of this kind (mutant|phase|plan|worker_start|worker_end|run_start|run_end).
+        #[arg(long)]
+        ev: Option<String>,
     },
 }
 
@@ -413,6 +438,14 @@ fn resolve_sources(
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let root = cli.root.canonicalize()?;
+    // Read-only inspection commands need neither config nor a source scan.
+    match &cli.cmd {
+        Cmd::Status => return progress::status(&root, cli.json_only),
+        Cmd::Events { tail, verdict, ev } => {
+            return progress::events(&root, *tail, verdict.as_deref(), ev.as_deref());
+        }
+        _ => {}
+    }
     let cfg = load_config(&root);
     let operators = if cli.operators.is_empty() {
         parse_operators(&cfg.operators)?
@@ -463,6 +496,7 @@ fn main() -> Result<()> {
         }
         Cmd::Show { mutant } => show(&mutant, &operators, &sources),
         Cmd::Run => run(&cli, &root, &operators, test_args, jobs, &sources),
+        Cmd::Status | Cmd::Events { .. } => unreachable!("handled before the source scan"),
     }
 }
 
@@ -567,6 +601,23 @@ fn run(
     jobs: usize,
     sources: &HashMap<Arc<str>, SourceFile>,
 ) -> Result<()> {
+    let obs = RunObserver::start(root, cli.timeout.unwrap_or(30), cli.progress)?;
+    let res = run_inner(cli, root, operators, test_args, jobs, sources, &obs);
+    if let Err(e) = &res {
+        obs.fail(&format!("{e:#}"));
+    }
+    res
+}
+
+fn run_inner(
+    cli: &Cli,
+    root: &Path,
+    operators: &[Operator],
+    test_args: Vec<String>,
+    jobs: usize,
+    sources: &HashMap<Arc<str>, SourceFile>,
+    obs: &Arc<RunObserver>,
+) -> Result<()> {
     let t0 = Instant::now();
     // 1. Generate mutants (AST parse once per file).
     let mut mutants: Vec<Mutant> = Vec::new();
@@ -576,6 +627,8 @@ fn run(
     }
     mutants.sort_by_key(|m| (m.path.to_string(), m.line, m.col));
     let gen_elapsed = t0.elapsed();
+    obs.set_total(mutants.len());
+    obs.phase("cache");
     eprintln!(
         "generated {} mutants in {} files ({:.2?})",
         mutants.len(),
@@ -598,7 +651,7 @@ fn run(
         };
         let key = edit_key(m.start, m.end, &m.replacement);
         if let Some(entry) = cache.get(&sf.bytes, &key) {
-            cached_outcomes.push(MutantOutcome {
+            let outcome = MutantOutcome {
                 mutant_id: m.id,
                 path: m.path.to_string(),
                 line: m.line,
@@ -606,7 +659,9 @@ fn run(
                 operator: format!("{:?}", m.operator),
                 verdict: entry.verdict.clone(),
                 detail: entry.detail.clone(),
-            });
+            };
+            obs.cached(&outcome);
+            cached_outcomes.push(outcome);
         } else {
             to_run.push(m.clone());
         }
@@ -651,7 +706,8 @@ fn run(
         direct_exec: !cli.no_direct,
         hook_dir,
     };
-    let runner = Runner::new(root, cfg);
+    let runner = Runner::new(root, cfg).with_observer(obs.clone());
+    obs.phase("run");
     let t1 = Instant::now();
     let mut outcomes = runner.run(&to_run, sources)?;
     let run_elapsed = t1.elapsed();
@@ -740,6 +796,7 @@ fn run(
         serde_json::to_vec_pretty(&report)?,
     )?;
 
+    obs.finish(&report);
     print_report_table(&report);
     Ok(())
 }
