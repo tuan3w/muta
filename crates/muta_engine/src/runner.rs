@@ -300,14 +300,20 @@ impl Runner {
         if mutants.is_empty() {
             return Vec::new();
         }
-        // Each worker pays a one-time fixed cost: interpreter startup plus the
-        // test module's module-level imports (e.g. `import pytest`, ~60-90ms).
-        // These fixed costs are paid CONCURRENTLY by all workers and contend
-        // for CPU and IO; on small batches, overspawning workers makes the run
-        // SLOWER (measured: jobs=8 ~0.14s vs jobs=4 ~0.11s on a 34-mutant dev
-        // workload). Cap the worker count so each worker gets a meaningful
-        // share of mutants and the concurrent fixed-cost load stays bounded.
-        let nworkers = self.cfg.jobs.max(1).min(mutants.len()).min(4);
+        // Each worker pays a one-time fixed cost (interpreter startup plus the
+        // test module imports, ~60-90ms), so a worker needs a few mutants to
+        // earn its keep: ask for one worker per MIN_MUTANTS_PER_WORKER
+        // mutants, up to --jobs. The old hard cap of 4 left most cores idle
+        // on real projects: measured on markupsafe (253 mutants) 4 workers
+        // 56s, 8 workers 31s, 16 workers 16s, 28 workers 10.5s, with
+        // identical verdicts; small suites are unaffected (a 50-mutant run
+        // takes 0.30s at 4, 12 or 25 workers).
+        const MIN_MUTANTS_PER_WORKER: usize = 4;
+        let nworkers = self
+            .cfg
+            .jobs
+            .max(1)
+            .min(mutants.len().div_ceil(MIN_MUTANTS_PER_WORKER));
         let chunk = mutants.len().div_ceil(nworkers).max(1);
         let specs: Vec<&[Mutant]> = mutants.chunks(chunk).collect();
         let worker_base = self.next_worker.fetch_add(specs.len(), Ordering::Relaxed);
