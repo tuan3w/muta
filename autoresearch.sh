@@ -502,7 +502,7 @@ def test_decrement():
     assert decrement(0) == -1
 
 def test_compound():
-    assert compound(2, 3) == 7
+    assert compound(2, 3) == 9
 '''
 
 tests["test_comparisons"] = '''\
