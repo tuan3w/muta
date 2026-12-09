@@ -390,7 +390,9 @@ impl Runner {
         ];
         if std::env::var("MUTA_WORKER_DEBUG").is_ok() {
             env.push(("MUTA_WORKER_DEBUG".to_string(), "1".to_string()));
-            let dbg_path = format!("{}/.muta_worker_dbg.log", self.root.display());
+            let dbg_path = std::env::var("MUTA_WORKER_DEBUG_LOG").unwrap_or_else(|_| {
+                format!("{}/.muta_worker_dbg.log", self.root.display())
+            });
             env.push(("MUTA_WORKER_DEBUG_LOG".to_string(), dbg_path));
         }
         if !self.cfg.hook_dir.as_os_str().is_empty() {

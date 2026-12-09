@@ -112,6 +112,9 @@ struct TestFileInfo {
     /// imported bindings: local name -> dotted module path (e.g. "pytest")
     imports: HashMap<String, String>,
     from_imports: HashMap<String, (String, String)>, // local -> (module, attr)
+    /// modules imported via `from M import *`: the test module can reference
+    /// ANY public name of M, so every function of M is a potential callee.
+    wildcard_imports: Vec<String>,
 }
 
 fn parse(bytes: &[u8]) -> Option<tree_sitter::Tree> {
@@ -319,6 +322,7 @@ pub fn plan_direct(
             functions: Vec::new(),
             imports: HashMap::new(),
             from_imports: HashMap::new(),
+            wildcard_imports: Vec::new(),
         };
         // module-level imports
         let mut cursor = root.walk();
@@ -347,6 +351,17 @@ pub fn plan_direct(
                         _ => None,
                     };
                     let Some(modname) = modname else { continue };
+                    // `from m import *`: tree-sitter models the star as a
+                    // named `wildcard_import` node. The test module can then
+                    // reference ANY public name of m, so record the module as
+                    // a wildcard importer (reachability still checked per mutant).
+                    let mut c3 = child.walk();
+                    for ch in child.children(&mut c3) {
+                        if ch.kind() == "wildcard_import" {
+                            info.wildcard_imports.push(modname.clone());
+                            break;
+                        }
+                    }
                     for imp in parts {
                         if imp.kind() != "dotted_name" {
                             continue;
@@ -419,7 +434,11 @@ pub fn plan_direct(
                 .from_imports
                 .values()
                 .any(|(m, _)| m == dotted || m.starts_with(&format!("{dotted}.")));
-            if direct || fromimp {
+            let wildcard = tinfo
+                .wildcard_imports
+                .iter()
+                .any(|m| m == dotted || m.starts_with(&format!("{dotted}.")));
+            if direct || fromimp || wildcard {
                 importers.push(trel.clone());
             }
         }
@@ -658,6 +677,14 @@ fn mutant_line_via_import(
                     };
                     if modname.as_deref() != Some(plan.module_name.as_str()) {
                         continue;
+                    }
+                    // `from M import *` binds every public name of M,
+                    // including the enclosing function: reachable.
+                    let mut c4 = child.walk();
+                    for ch in child.children(&mut c4) {
+                        if ch.kind() == "wildcard_import" {
+                            return true;
+                        }
                     }
                     for imp in parts {
                         if let Some(full) = dotted_import(imp, &ts.bytes) {
