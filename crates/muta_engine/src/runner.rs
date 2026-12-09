@@ -804,7 +804,6 @@ def _rp(p):
 
 
 def purge():
-    """Full purge: remove all project modules from sys.modules."""
     rootreal = _rp(root) + os.sep
     for name in list(sys.modules):
         mod = sys.modules.get(name)
@@ -822,70 +821,6 @@ def purge():
     rootreal3 = _rp(root)
     for key in list(sys.path_importer_cache):
         if _rp(key).startswith(rootreal3):
-            del sys.path_importer_cache[key]
-
-
-# Cache: target path -> module name (computed once per unique target)
-_mod_name_cache = {}
-
-
-def purge_target(target):
-    """Targeted purge: remove the target module AND test modules that import it.
-    
-    Test modules cache their `from X import *` bindings, so they must be
-    purged too — otherwise they retain references to the unmutated module.
-    """
-    # Convert target path to module name: src/arithmetic.py -> src.arithmetic
-    mod_name = _mod_name_cache.get(target)
-    if mod_name is None:
-        stem = os.path.basename(target)
-        if stem.endswith(".py"):
-            stem = stem[:-3]
-        d = os.path.dirname(target)
-        if d:
-            mod_name = d.replace(os.sep, ".") + "." + stem
-        else:
-            mod_name = stem
-        _mod_name_cache[target] = mod_name
-    
-    prefix = mod_name + "."
-    target_real = _rp(os.path.join(root, target))
-    
-    # Derive likely test module names from the target module by convention.
-    # Convention: src/arithmetic.py -> tests/test_arithmetic or test_arithmetic
-    # Avoids reading source files; cached per target so repeat calls are free.
-    test_mods_key = "_tm_" + target
-    test_mods = globals().get(test_mods_key)
-    if test_mods is None:
-        test_mods = set()
-        _stem = os.path.basename(target)
-        if _stem.endswith(".py"):
-            _stem = _stem[:-3]
-        for candidate in ("tests.test_" + _stem, "test.test_" + _stem, "test_" + _stem):
-            if candidate in sys.modules:
-                test_mods.add(candidate)
-        globals()[test_mods_key] = test_mods
-    importers = test_mods
-    
-    # Single pass: remove target, submodules, file-path matches, and importers
-    to_remove = set()
-    for name in sys.modules:
-        if name == mod_name or name.startswith(prefix):
-            to_remove.add(name)
-        elif name in importers:
-            to_remove.add(name)
-        else:
-            mod = sys.modules.get(name)
-            f = getattr(mod, "__file__", None)
-            if f and _rp(f) == target_real:
-                to_remove.add(name)
-    for name in to_remove:
-        del sys.modules[name]
-    
-    # Clear path importer cache for the target's directory
-    target_dir = _rp(os.path.join(root, os.path.dirname(target))) if os.path.dirname(target) else _rp(root)
-    for key in list(sys.path_importer_cache):
-        if _rp(key) == target_dir:
             del sys.path_importer_cache[key]
 
 
@@ -1018,7 +953,7 @@ def target_stem(target):
 def run_pytest(start, end, rep_b64, target):
     os.environ["MUTA_TARGET"] = target
     os.environ["MUTA_EDIT"] = "%d:%d:%s" % (start, end, rep_b64)
-    purge_target(target)
+    purge()
     import io as _io
     import contextlib as _cl
     buf = _io.StringIO()
