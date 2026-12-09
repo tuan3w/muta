@@ -549,8 +549,13 @@ pub fn mutant_line_is_reachable(
     let Some((enc, _, _)) = enclosing else {
         return false;
     };
-    // any planned test function whose callee closure reaches `enc`
+    // any planned test function whose callee closure reaches `enc`; a test
+    // module that wildcard-imports the module binds every public name of it,
+    // so every test function there can call `enc` directly.
     for trel in &plan.test_modules {
+        if wildcard_imports_module(root, trel, &plan.module_name) {
+            return true;
+        }
         let Some(ts) = find_test_file(root, trel, sources) else {
             return false;
         };
@@ -707,6 +712,47 @@ fn mutant_line_via_import(
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Does test module `trel` contain `from <module_name> import *`? Such a
+/// module binds every public name of the target, so any test function in it
+/// can reference any function of the mutated module.
+fn wildcard_imports_module(
+    root: &std::path::Path,
+    trel: &str,
+    module_name: &str,
+) -> bool {
+    let empty = HashMap::new();
+    let Some(ts) = find_test_file(root, trel, &empty) else {
+        return false;
+    };
+    let Some(ttree) = parse(&ts.bytes) else {
+        return false;
+    };
+    let mut c = ttree.root_node().walk();
+    for child in ttree.root_node().children(&mut c) {
+        if child.kind() != "import_from_statement" {
+            continue;
+        }
+        let mut w = child.walk();
+        let mut parts = child.named_children(&mut w);
+        let modname = match parts.next() {
+            Some(m) if m.kind() == "dotted_name" => {
+                text(&ts.bytes, m).map(|s| s.to_string())
+            }
+            _ => None,
+        };
+        if modname.as_deref() != Some(module_name) {
+            continue;
+        }
+        let mut c4 = child.walk();
+        for ch in child.children(&mut c4) {
+            if ch.kind() == "wildcard_import" {
+                return true;
             }
         }
     }

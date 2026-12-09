@@ -646,7 +646,13 @@ fn run_inner(
         let ms = muta_engine::mutate::collect_mutants(sf, operators)?;
         mutants.extend(ms);
     }
-    mutants.sort_by_key(|m| (m.path.to_string(), m.line, m.col));
+    // Mutant ids are per-file (collect_mutants starts each file at 0); the
+    // runner, plans map and cache match outcomes by id, so renumber globally
+    // after concatenation — otherwise ids collide across files and mutants
+    // get the wrong plan (or the wrong cached verdict).
+    for (i, m) in mutants.iter_mut().enumerate() {
+        m.id = i as u64;
+    }
     let gen_elapsed = t0.elapsed();
     obs.set_total(mutants.len());
     obs.phase("cache");

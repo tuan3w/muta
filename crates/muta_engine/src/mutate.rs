@@ -447,9 +447,9 @@ fn condition_negation(
         .or_else(|| node.named_child(1))?;
     let t = text(src, cond);
     if t.starts_with(b"not ") {
-        // `not x` -> `x`
-        let s = cond.start_byte() + 4;
-        let e = cond.end_byte();
+        // `not x` -> `x`: delete the "not " prefix (4 bytes), keep the operand.
+        let s = cond.start_byte();
+        let e = cond.start_byte() + 4;
         return Some((s, e, Vec::new(), Operator::ConditionNegation));
     }
     let mut rep = b"not (".to_vec();
