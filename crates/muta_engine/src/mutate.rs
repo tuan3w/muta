@@ -68,6 +68,13 @@ pub struct Mutant {
     /// 1-based line of the edit start, for reports.
     pub line: u32,
     pub col: u32,
+    /// True when the mutated byte range lies inside a `while`/`for` loop body
+    /// (or a loop condition). Mutations here can change loop termination and
+    /// hang; the scheduler runs them last within a worker batch so a hang does
+    /// not strand cheaper mutants behind it (measured ~0.44s tail on the
+    /// benchmark fixture). Purely a scheduling hint: verdicts are keyed by id,
+    /// so order is correctness-neutral.
+    pub in_loop: bool,
 }
 
 pub struct ParseOutput {
@@ -92,7 +99,7 @@ pub fn collect_mutants(sf: &SourceFile, operators: &[Operator]) -> Result<Vec<Mu
     let mut out = Vec::new();
     let mut id = 0u64;
     let root = tree.root_node();
-    visit(root, sf, operators, &mut out, &mut id);
+    visit(root, sf, operators, &mut out, &mut id, 0);
     let line_starts = line_table(&sf.bytes);
     for m in &mut out {
         let (l, c) = offset_to_line_col(&line_starts, m.start);
@@ -137,35 +144,43 @@ fn visit<'tree>(
     ops: &[Operator],
     out: &mut Vec<Mutant>,
     id: &mut u64,
+    depth: usize,
 ) {
     let src = &sf.bytes[..];
+    let in_loop = depth > 0;
+    // Entering a loop increments depth for its subtree; the loop's own
+    // condition/operator mutants are still considered "in loop".
+    let child_depth = match node.kind() {
+        "while_statement" | "for_statement" => depth + 1,
+        _ => depth,
+    };
     match node.kind() {
         "binary_operator" => {
             if (enabled(ops, Operator::Arithmetic) || enabled(ops, Operator::Boolean))
                 && let Some(muts) = arithmetic_variants(src, node, ops)
             {
-                push_all(out, id, &sf.path, muts);
+                push_all(out, id, &sf.path, muts, in_loop);
             }
         }
         "comparison_operator" => {
             if enabled(ops, Operator::Comparison)
                 && let Some(muts) = comparison_variants(src, node, ops)
             {
-                push_all(out, id, &sf.path, muts);
+                push_all(out, id, &sf.path, muts, in_loop);
             }
         }
         "boolean_operator" => {
             if enabled(ops, Operator::Boolean)
                 && let Some(m) = boolean_variant(src, node)
             {
-                push(out, id, &sf.path, m);
+                push(out, id, &sf.path, m, in_loop);
             }
         }
         "integer" | "float" => {
             if enabled(ops, Operator::NumberLiteral)
                 && let Some(m) = number_literal_variant(src, node)
             {
-                push(out, id, &sf.path, m);
+                push(out, id, &sf.path, m, in_loop);
             }
         }
         "true" => {
@@ -177,35 +192,31 @@ fn visit<'tree>(
                     node,
                     Operator::Boolean,
                     b"False".to_vec(),
+                    in_loop,
                 );
             }
         }
         "false" => {
             if enabled(ops, Operator::Boolean) {
-                push_raw(out, id, &sf.path, node, Operator::Boolean, b"True".to_vec());
+                push_raw(out, id, &sf.path, node, Operator::Boolean, b"True".to_vec(), in_loop);
             }
         }
         "none" => {
             // none -> a truthy value; catches tests that rely on None-ness
             if enabled(ops, Operator::Boolean) {
-                push_raw(out, id, &sf.path, node, Operator::Boolean, b"1".to_vec());
+                push_raw(out, id, &sf.path, node, Operator::Boolean, b"1".to_vec(), in_loop);
             }
         }
         "call" => {
             if enabled(ops, Operator::CallReturn)
                 && let Some(m) = call_return_variant(src, node)
             {
-                push(out, id, &sf.path, m);
+                push(out, id, &sf.path, m, in_loop);
             }
         }
         "decorator" => {
             if enabled(ops, Operator::Decorator) {
-                // skip the leading '@' and trailing newline handling: delete
-                // from node start through end of line
-                let s = node.start_byte();
-                let e = node.end_byte();
-                push_raw(out, id, &sf.path, node, Operator::Decorator, Vec::new());
-                let _ = (s, e);
+                push_raw(out, id, &sf.path, node, Operator::Decorator, Vec::new(), in_loop);
             }
         }
         "conditional_expression" => {}
@@ -213,7 +224,7 @@ fn visit<'tree>(
             if enabled(ops, Operator::ConditionNegation)
                 && let Some(m) = condition_negation(src, node, ops)
             {
-                push(out, id, &sf.path, m);
+                push(out, id, &sf.path, m, in_loop);
             }
         }
         "return_statement" => {
@@ -232,6 +243,7 @@ fn visit<'tree>(
                     operator: Operator::ReturnValue,
                     line: 0,
                     col: 0,
+                    in_loop,
                 });
             }
         }
@@ -242,7 +254,7 @@ fn visit<'tree>(
                     .or_else(|| node.child_by_field_name("subscript"))
                 && let Some(m) = off_by_one(src, idx)
             {
-                push(out, id, &sf.path, m);
+                push(out, id, &sf.path, m, in_loop);
             }
         }
         "assignment" => {
@@ -254,7 +266,7 @@ fn visit<'tree>(
             if enabled(ops, Operator::Augmented)
                 && let Some(muts) = augmented_variant(src, node, ops)
             {
-                push_all(out, id, &sf.path, muts);
+                push_all(out, id, &sf.path, muts, in_loop);
             }
         }
         "not_operator" if enabled(ops, Operator::Boolean) => {
@@ -265,7 +277,7 @@ fn visit<'tree>(
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        visit(child, sf, ops, out, id);
+        visit(child, sf, ops, out, id, child_depth);
     }
 }
 
@@ -282,6 +294,7 @@ fn push_raw(
     node: Node<'_>,
     op: Operator,
     replacement: Vec<u8>,
+    in_loop: bool,
 ) {
     out.push(Mutant {
         id: next_id(id),
@@ -292,10 +305,11 @@ fn push_raw(
         operator: op,
         line: 0,
         col: 0,
+        in_loop,
     });
 }
 
-fn push(out: &mut Vec<Mutant>, id: &mut u64, path: &Arc<str>, m: RawMutant) {
+fn push(out: &mut Vec<Mutant>, id: &mut u64, path: &Arc<str>, m: RawMutant, in_loop: bool) {
     out.push(Mutant {
         id: next_id(id),
         path: path.clone(),
@@ -305,12 +319,13 @@ fn push(out: &mut Vec<Mutant>, id: &mut u64, path: &Arc<str>, m: RawMutant) {
         operator: m.3,
         line: 0,
         col: 0,
+        in_loop,
     });
 }
 
-fn push_all(out: &mut Vec<Mutant>, id: &mut u64, path: &Arc<str>, muts: Vec<RawMutant>) {
+fn push_all(out: &mut Vec<Mutant>, id: &mut u64, path: &Arc<str>, muts: Vec<RawMutant>, in_loop: bool) {
     for m in muts {
-        push(out, id, path, m);
+        push(out, id, path, m, in_loop);
     }
 }
 
