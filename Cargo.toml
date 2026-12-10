@@ -39,7 +39,7 @@ tree-sitter-python = "0.25.0"
 walkdir = "2.5.1"
 toml = "0.8"
 parking_lot = "0.13.0"
-muta_engine = { path = "crates/muta_engine" }
+muta_engine = { path = "crates/muta_engine", version = "0.2.4" }
 
 [profile.release]
 lto = "thin"
