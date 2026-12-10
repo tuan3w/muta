@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-10
+
+### Added
+- Per-crate READMEs (`muta_engine`, `muta_cli`) rendered on crates.io.
+
 ## [0.2.4] - 2026-12-10
 
 ### Added
@@ -53,7 +58,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Run observability: `muta status`, `muta events`, `.muta/run` ledger, and
   `--progress` for live run monitoring.
 
-[Unreleased]: https://github.com/tuan3w/muta/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/tuan3w/muta/compare/v0.2.5...HEAD
+[0.2.5]: https://github.com/tuan3w/muta/releases/tag/v0.2.5
 [0.2.4]: https://github.com/tuan3w/muta/releases/tag/v0.2.4
 [0.2.3]: https://github.com/tuan3w/muta/releases/tag/v0.2.3
 [0.2.2]: https://github.com/tuan3w/muta/releases/tag/v0.2.2
