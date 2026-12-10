@@ -26,14 +26,19 @@ limit. Via:
 
 ## Installation
 
-Download a prebuilt binary for your platform from the
-[releases page](https://github.com/tuan3w/muta/releases), or build from source:
+| | |
+|---|---|
+| **crates.io** | [![crates.io](https://img.shields.io/crates/v/muta_cli.svg)](https://crates.io/crates/muta_cli) [![docs.rs](https://docs.rs/muta_cli/badge.svg)](https://docs.rs/muta_cli) |
+| **GitHub Releases** | [prebuilt binaries](https://github.com/tuan3w/muta/releases) for Linux, macOS, Windows |
 
 ```bash
-cargo install --path crates/muta_cli
-# or
+cargo install muta_cli        # from crates.io
+# or download a prebuilt binary from the releases page, or build from source:
 cargo build --release
 ```
+
+The engine library is published separately as [`muta_engine`](https://crates.io/crates/muta_engine)
+([docs.rs](https://docs.rs/muta_engine)) if you want to embed mutation testing in your own tool.
 
 ## Quickstart
 
