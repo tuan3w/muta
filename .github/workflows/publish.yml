@@ -1,0 +1,75 @@
+name: Publish to crates.io
+
+# Publishes muta_engine then muta_cli to crates.io whenever a version tag
+# (e.g. v0.2.4) is pushed AND the cargo-dist Release workflow has announced it.
+# Requires the CARGO_REGISTRY_TOKEN repo secret.
+
+on:
+  push:
+    tags:
+      - '**[0-9]+.[0-9]+.[0-9]+*'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  wait-for-release:
+    name: wait for GitHub Release
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Wait for the Release workflow to finish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          for i in $(seq 1 60); do
+            # Find the release run for this tag.
+            run_id=$(gh run list --workflow Release --limit 20 --json databaseId,headSha \
+              | jq -r --arg sha "$(git rev-parse HEAD)" '.[] | select(.headSha == $sha) | .databaseId' | head -1)
+            if [ -n "$run_id" ]; then
+              status=$(gh run view "$run_id" --json status,conclusion --jq '.status + " " + (.conclusion // "")')
+              echo "release run $run_id: $status"
+              case "$status" in
+                "completed success") echo "release published"; exit 0 ;;
+                "completed "*) echo "release run failed/skipped"; exit 1 ;;
+              esac
+            fi
+            sleep 15
+          done
+          echo "timed out waiting for release run"
+          exit 1
+
+  publish:
+    name: cargo publish
+    needs: wait-for-release
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Publish muta_engine
+        run: cargo publish -p muta_engine --token "$CARGO_REGISTRY_TOKEN"
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - name: Wait for crates.io index to include muta_engine
+        run: |
+          for i in $(seq 1 40); do
+            if curl -sf "https://crates.io/api/v1/crates/muta_engine" | jq -e '.crate.max_stable_version == "'$(grep -m1 '^version' crates/muta_engine/Cargo.toml | sed 's/.*"\(.*\)"/\1/')'"' >/dev/null 2>&1; then
+              echo "muta_engine visible on crates.io"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "muta_engine not visible after 10 minutes"
+          exit 1
+      - name: Publish muta_cli
+        run: cargo publish -p muta_cli --token "$CARGO_REGISTRY_TOKEN"
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
