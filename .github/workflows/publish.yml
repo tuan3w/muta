@@ -61,7 +61,8 @@ jobs:
       - name: Wait for crates.io index to include muta_engine
         run: |
           for i in $(seq 1 40); do
-            if curl -sf "https://crates.io/api/v1/crates/muta_engine" | jq -e '.crate.max_stable_version == "'$(grep -m1 '^version' crates/muta_engine/Cargo.toml | sed 's/.*"\(.*\)"/\1/')'"' >/dev/null 2>&1; then
+            ver=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')
+            if curl -sf "https://crates.io/api/v1/crates/muta_engine" | jq -e ".crate.max_stable_version == \"$ver\"" >/dev/null 2>&1; then
               echo "muta_engine visible on crates.io"
               exit 0
             fi
