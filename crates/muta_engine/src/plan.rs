@@ -721,11 +721,7 @@ fn mutant_line_via_import(
 /// Does test module `trel` contain `from <module_name> import *`? Such a
 /// module binds every public name of the target, so any test function in it
 /// can reference any function of the mutated module.
-fn wildcard_imports_module(
-    root: &std::path::Path,
-    trel: &str,
-    module_name: &str,
-) -> bool {
+fn wildcard_imports_module(root: &std::path::Path, trel: &str, module_name: &str) -> bool {
     let empty = HashMap::new();
     let Some(ts) = find_test_file(root, trel, &empty) else {
         return false;
@@ -741,9 +737,7 @@ fn wildcard_imports_module(
         let mut w = child.walk();
         let mut parts = child.named_children(&mut w);
         let modname = match parts.next() {
-            Some(m) if m.kind() == "dotted_name" => {
-                text(&ts.bytes, m).map(|s| s.to_string())
-            }
+            Some(m) if m.kind() == "dotted_name" => text(&ts.bytes, m).map(|s| s.to_string()),
             _ => None,
         };
         if modname.as_deref() != Some(module_name) {

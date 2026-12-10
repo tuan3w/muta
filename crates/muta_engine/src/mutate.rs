@@ -198,13 +198,29 @@ fn visit<'tree>(
         }
         "false" => {
             if enabled(ops, Operator::Boolean) {
-                push_raw(out, id, &sf.path, node, Operator::Boolean, b"True".to_vec(), in_loop);
+                push_raw(
+                    out,
+                    id,
+                    &sf.path,
+                    node,
+                    Operator::Boolean,
+                    b"True".to_vec(),
+                    in_loop,
+                );
             }
         }
         "none" => {
             // none -> a truthy value; catches tests that rely on None-ness
             if enabled(ops, Operator::Boolean) {
-                push_raw(out, id, &sf.path, node, Operator::Boolean, b"1".to_vec(), in_loop);
+                push_raw(
+                    out,
+                    id,
+                    &sf.path,
+                    node,
+                    Operator::Boolean,
+                    b"1".to_vec(),
+                    in_loop,
+                );
             }
         }
         "call" => {
@@ -216,7 +232,15 @@ fn visit<'tree>(
         }
         "decorator" => {
             if enabled(ops, Operator::Decorator) {
-                push_raw(out, id, &sf.path, node, Operator::Decorator, Vec::new(), in_loop);
+                push_raw(
+                    out,
+                    id,
+                    &sf.path,
+                    node,
+                    Operator::Decorator,
+                    Vec::new(),
+                    in_loop,
+                );
             }
         }
         "conditional_expression" => {}
@@ -323,7 +347,13 @@ fn push(out: &mut Vec<Mutant>, id: &mut u64, path: &Arc<str>, m: RawMutant, in_l
     });
 }
 
-fn push_all(out: &mut Vec<Mutant>, id: &mut u64, path: &Arc<str>, muts: Vec<RawMutant>, in_loop: bool) {
+fn push_all(
+    out: &mut Vec<Mutant>,
+    id: &mut u64,
+    path: &Arc<str>,
+    muts: Vec<RawMutant>,
+    in_loop: bool,
+) {
     for m in muts {
         push(out, id, path, m, in_loop);
     }
