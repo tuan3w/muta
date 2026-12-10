@@ -3,3 +3,5 @@ __pycache__/
 .muta/
 *.pyc
 bench/
+autoresearch.*
+.autoresearch/
