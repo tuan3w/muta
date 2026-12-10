@@ -112,6 +112,9 @@ struct TestFileInfo {
     /// imported bindings: local name -> dotted module path (e.g. "pytest")
     imports: HashMap<String, String>,
     from_imports: HashMap<String, (String, String)>, // local -> (module, attr)
+    /// modules imported via `from M import *`: the test module can reference
+    /// ANY public name of M, so every function of M is a potential callee.
+    wildcard_imports: Vec<String>,
 }
 
 fn parse(bytes: &[u8]) -> Option<tree_sitter::Tree> {
@@ -319,6 +322,7 @@ pub fn plan_direct(
             functions: Vec::new(),
             imports: HashMap::new(),
             from_imports: HashMap::new(),
+            wildcard_imports: Vec::new(),
         };
         // module-level imports
         let mut cursor = root.walk();
@@ -347,6 +351,17 @@ pub fn plan_direct(
                         _ => None,
                     };
                     let Some(modname) = modname else { continue };
+                    // `from m import *`: tree-sitter models the star as a
+                    // named `wildcard_import` node. The test module can then
+                    // reference ANY public name of m, so record the module as
+                    // a wildcard importer (reachability still checked per mutant).
+                    let mut c3 = child.walk();
+                    for ch in child.children(&mut c3) {
+                        if ch.kind() == "wildcard_import" {
+                            info.wildcard_imports.push(modname.clone());
+                            break;
+                        }
+                    }
                     for imp in parts {
                         if imp.kind() != "dotted_name" {
                             continue;
@@ -419,7 +434,11 @@ pub fn plan_direct(
                 .from_imports
                 .values()
                 .any(|(m, _)| m == dotted || m.starts_with(&format!("{dotted}.")));
-            if direct || fromimp {
+            let wildcard = tinfo
+                .wildcard_imports
+                .iter()
+                .any(|m| m == dotted || m.starts_with(&format!("{dotted}.")));
+            if direct || fromimp || wildcard {
                 importers.push(trel.clone());
             }
         }
@@ -530,8 +549,13 @@ pub fn mutant_line_is_reachable(
     let Some((enc, _, _)) = enclosing else {
         return false;
     };
-    // any planned test function whose callee closure reaches `enc`
+    // any planned test function whose callee closure reaches `enc`; a test
+    // module that wildcard-imports the module binds every public name of it,
+    // so every test function there can call `enc` directly.
     for trel in &plan.test_modules {
+        if wildcard_imports_module(root, trel, &plan.module_name) {
+            return true;
+        }
         let Some(ts) = find_test_file(root, trel, sources) else {
             return false;
         };
@@ -659,6 +683,14 @@ fn mutant_line_via_import(
                     if modname.as_deref() != Some(plan.module_name.as_str()) {
                         continue;
                     }
+                    // `from M import *` binds every public name of M,
+                    // including the enclosing function: reachable.
+                    let mut c4 = child.walk();
+                    for ch in child.children(&mut c4) {
+                        if ch.kind() == "wildcard_import" {
+                            return true;
+                        }
+                    }
                     for imp in parts {
                         if let Some(full) = dotted_import(imp, &ts.bytes) {
                             let last = full.rsplit('.').next().unwrap_or(&full);
@@ -680,6 +712,41 @@ fn mutant_line_via_import(
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Does test module `trel` contain `from <module_name> import *`? Such a
+/// module binds every public name of the target, so any test function in it
+/// can reference any function of the mutated module.
+fn wildcard_imports_module(root: &std::path::Path, trel: &str, module_name: &str) -> bool {
+    let empty = HashMap::new();
+    let Some(ts) = find_test_file(root, trel, &empty) else {
+        return false;
+    };
+    let Some(ttree) = parse(&ts.bytes) else {
+        return false;
+    };
+    let mut c = ttree.root_node().walk();
+    for child in ttree.root_node().children(&mut c) {
+        if child.kind() != "import_from_statement" {
+            continue;
+        }
+        let mut w = child.walk();
+        let mut parts = child.named_children(&mut w);
+        let modname = match parts.next() {
+            Some(m) if m.kind() == "dotted_name" => text(&ts.bytes, m).map(|s| s.to_string()),
+            _ => None,
+        };
+        if modname.as_deref() != Some(module_name) {
+            continue;
+        }
+        let mut c4 = child.walk();
+        for ch in child.children(&mut c4) {
+            if ch.kind() == "wildcard_import" {
+                return true;
             }
         }
     }

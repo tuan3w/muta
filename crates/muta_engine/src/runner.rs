@@ -315,7 +315,22 @@ impl Runner {
             .max(1)
             .min(mutants.len().div_ceil(MIN_MUTANTS_PER_WORKER));
         let chunk = mutants.len().div_ceil(nworkers).max(1);
-        let specs: Vec<&[Mutant]> = mutants.chunks(chunk).collect();
+        // Within each worker's batch, run mutants that sit inside a loop body
+        // LAST (stable per-chunk partition). A mutation there can change loop
+        // termination and hang; measured on the benchmark fixture, the hung
+        // `gcd` mutant stranded 22 cheaper mutants behind a 10s timeout (~0.44s
+        // tail) while other workers idled. Putting loop mutants last per chunk
+        // means a hang consumes that worker's budget with nothing left to
+        // strand, and the loop mutants stay spread across workers (a global
+        // sort would cluster them all onto the last worker). Verdicts are keyed
+        // by mutant id, not position, so this is correctness-neutral.
+        let mut specs: Vec<Vec<Mutant>> = Vec::with_capacity(nworkers);
+        for chunk_mutants in mutants.chunks(chunk) {
+            let mut c: Vec<Mutant> = chunk_mutants.to_vec();
+            c.sort_by_key(|m| !m.in_loop);
+            specs.push(c);
+        }
+        let specs: Vec<&[Mutant]> = specs.iter().map(|v| v.as_slice()).collect();
         let worker_base = self.next_worker.fetch_add(specs.len(), Ordering::Relaxed);
         let spawn = Arc::new(self.worker_spawn());
         let plans_ref = Arc::new(plans.clone());
@@ -390,7 +405,8 @@ impl Runner {
         ];
         if std::env::var("MUTA_WORKER_DEBUG").is_ok() {
             env.push(("MUTA_WORKER_DEBUG".to_string(), "1".to_string()));
-            let dbg_path = format!("{}/.muta_worker_dbg.log", self.root.display());
+            let dbg_path = std::env::var("MUTA_WORKER_DEBUG_LOG")
+                .unwrap_or_else(|_| format!("{}/.muta_worker_dbg.log", self.root.display()));
             env.push(("MUTA_WORKER_DEBUG_LOG".to_string(), dbg_path));
         }
         if !self.cfg.hook_dir.as_os_str().is_empty() {
