@@ -10,13 +10,14 @@ Mutation testing answers a question no coverage tool can: **if you changed the c
 |------|----------|-------|
 | mutmut | Python AST, sequential | ~31 mut/s (baseline) |
 | cosmic-ray | Python AST, sequential | similar |
-| **muta** | **Rust + tree-sitter, parallel workers, direct-exec** | **~1430 mut/s (46x)** |
+| **muta** | **Rust + tree-sitter, parallel workers, direct-exec** | **~360 mut/s/core (12x)** |
 
-Measured on an 187-mutant workload across 11 source files (Python 3.14, 4 workers,
-`--timeout 10`): muta processes the non-hanging mutants at **~1430 mut/s** —
-the full run is bounded by a single mutant that genuinely loops forever (a real
-mutation-testing finding: the suite has no guard against it), verdicted `timeout`
-after the per-mutant limit. Via:
+Measured on an 187-mutant workload across 11 source files (Python 3.14): muta
+processes mutants at **~360 mut/s per core** (~12x mutmut's ~31 mut/s) via direct-exec
+and parallel workers; on 4 cores that is ~1430 mut/s aggregate. The headline run is
+bounded by a single mutant that genuinely loops forever (a real mutation-testing
+finding: the suite has no guard against it), verdicted `timeout` after the per-mutant
+limit. Via:
 
 1. **AST parsing in Rust** — tree-sitter parses once per file; operators are byte-range replacements computed up front.
 2. **Direct-exec fast path** — ~94% of mutants are applied by splicing bytes into the module's code object and re-executing, skipping pytest collection entirely (canary-guarded for soundness; wildcard-import test modules included).
