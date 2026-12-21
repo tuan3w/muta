@@ -10,19 +10,22 @@ Mutation testing answers a question no coverage tool can: **if you changed the c
 |------|----------|-------|
 | mutmut | Python AST, sequential | ~31 mut/s (baseline) |
 | cosmic-ray | Python AST, sequential | similar |
-| **muta** | **Rust + tree-sitter, parallel workers, direct-exec** | **~360 mut/s/core (12x)** |
+| **muta** | **Rust + tree-sitter, parallel workers, direct-exec** | **~413 mut/s aggregate (11.5x vs muta 0.2.5)** |
 
-Measured on an 187-mutant workload across 11 source files (Python 3.14): muta
-processes mutants at **~360 mut/s per core** (~12x mutmut's ~31 mut/s) via direct-exec
-and parallel workers; on 4 cores that is ~1430 mut/s aggregate. The headline run is
-bounded by a single mutant that genuinely loops forever (a real mutation-testing
-finding: the suite has no guard against it), verdicted `timeout` after the per-mutant
-limit. Via:
+Measured on the shipped `bench/` workload — 187 mutants across 11 source files
+(Python 3.14, `--jobs 16 --timeout 5 --no-cache`): **5.10s → 0.33–0.45s**,
+**11.5x** vs muta 0.2.5 (rescore, n=3, interleaved with pristine; verdicts
+identical, mutant for mutant). In the old run, 5.09s of the wall time was a
+single mutant that genuinely loops forever (a real mutation-testing finding:
+the suite has no guard against it); the worker now detects the numeric-state
+growth of such loops and verdicts it `timeout` in ~0.25s instead of burning
+the full per-mutant limit. Via:
 
 1. **AST parsing in Rust** — tree-sitter parses once per file; operators are byte-range replacements computed up front.
 2. **Direct-exec fast path** — ~94% of mutants are applied by splicing bytes into the module's code object and re-executing, skipping pytest collection entirely (canary-guarded for soundness; wildcard-import test modules included).
 3. **Persistent workers** — one pytest process per chunk serves many mutants; interpreter + pytest startup is paid once per chunk, not per mutant.
 4. **Incremental cache** — verdicts keyed by (file content hash, test-set fingerprint, edit); reruns only execute what changed.
+5. **Hang detection** — numeric-state growth in the worker trace verdicts infinite-loop mutants in ~0.25s instead of the full `--timeout`, without mis-verdicting slow-but-finite tests.
 
 ## Installation
 

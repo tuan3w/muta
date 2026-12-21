@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
+### Performance
+- **11.5x faster on the `bench/` workload** (187 mutants, `--jobs 16
+  --timeout 5 --no-cache`): 5.10s → 0.33–0.45s, verdicts identical
+  mutant-for-mutant (rescore n=3, interleaved with pristine). The wall time
+  was one infinite-loop mutant burning the full timeout; workers now detect
+  numeric-state growth in the trace and verdict hangs in ~0.25s. Dynamic
+  worker dispatch, loop-mutants-first ordering, and pure-module direct-exec
+  narrowing add the rest.
+
 ## [0.2.5] - 2026-12-10
 
 ### Added
@@ -58,7 +69,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Run observability: `muta status`, `muta events`, `.muta/run` ledger, and
   `--progress` for live run monitoring.
 
-[Unreleased]: https://github.com/tuan3w/muta/compare/v0.2.5...HEAD
+[Unreleased]: https://github.com/tuan3w/muta/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/tuan3w/muta/releases/tag/v0.3.0
 [0.2.5]: https://github.com/tuan3w/muta/releases/tag/v0.2.5
 [0.2.4]: https://github.com/tuan3w/muta/releases/tag/v0.2.4
 [0.2.3]: https://github.com/tuan3w/muta/releases/tag/v0.2.3

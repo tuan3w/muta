@@ -1,3 +1,4 @@
+// diag: no-op comment
 //! Parallel test execution for mutants.
 //!
 //! Design goals:
@@ -156,11 +157,15 @@ impl Runner {
         // running anything (the pytest path would only pay collection cost to
         // discover the same SyntaxError). Gated on worker_mode: the legacy
         // per-mutant subprocess path keeps its own (exit-code) verdicts.
+        let _syntax_t0 = std::time::Instant::now();
         let syntax_broken: std::collections::HashSet<u64> = if self.cfg.worker_mode {
             crate::plan::syntax_error_mutants(mutants, files)
         } else {
             std::collections::HashSet::new()
         };
+        if std::env::var("MUTA_DEBUG").is_ok() {
+            eprintln!("[muta] syntax check: {:.2?}", _syntax_t0.elapsed());
+        }
         let (runnable, broken): (Vec<&Mutant>, Vec<&Mutant>) =
             mutants.iter().partition(|m| !syntax_broken.contains(&m.id));
         if !broken.is_empty() && std::env::var("MUTA_DEBUG").is_ok() {
@@ -192,11 +197,15 @@ impl Runner {
         }
         let mutants = &runnable;
         // Static direct-exec plan: which mutants can skip pytest entirely.
+        let _plan_t0 = std::time::Instant::now();
         let plans = if self.cfg.direct_exec {
             crate::plan::plan_for_mutants(&self.root, mutants, files)
         } else {
             HashMap::new()
         };
+        if std::env::var("MUTA_DEBUG").is_ok() {
+            eprintln!("[muta] planning: {:.2?}", _plan_t0.elapsed());
+        }
         if std::env::var("MUTA_DEBUG").is_ok() {
             eprintln!(
                 "[muta] direct-exec planned {}/{} mutants (direct_exec={})",
@@ -314,68 +323,90 @@ impl Runner {
             .jobs
             .max(1)
             .min(mutants.len().div_ceil(MIN_MUTANTS_PER_WORKER));
-        let chunk = mutants.len().div_ceil(nworkers).max(1);
-        // Within each worker's batch, run mutants that sit inside a loop body
-        // LAST (stable per-chunk partition). A mutation there can change loop
-        // termination and hang; measured on the benchmark fixture, the hung
-        // `gcd` mutant stranded 22 cheaper mutants behind a 10s timeout (~0.44s
-        // tail) while other workers idled. Putting loop mutants last per chunk
-        // means a hang consumes that worker's budget with nothing left to
-        // strand, and the loop mutants stay spread across workers (a global
-        // sort would cluster them all onto the last worker). Verdicts are keyed
-        // by mutant id, not position, so this is correctness-neutral.
-        let mut specs: Vec<Vec<Mutant>> = Vec::with_capacity(nworkers);
-        for chunk_mutants in mutants.chunks(chunk) {
+        // Dynamic dispatch over many small chunks instead of one static
+        // partition per worker. A static partition strands a worker on a
+        // hanging or slow (full-pytest) mutant while the rest idle at the
+        // tail; here each worker claims the next chunk from a shared atomic
+        // counter whenever its process answers, so fast workers steal work
+        // from slow ones and the last chunk starts as early as possible.
+        // Risky mutants (inside a loop body, where a mutation can change
+        // termination) are ordered first so any hang starts at worker
+        // startup and its --timeout expires in parallel with all the cheap
+        // work, instead of after a prefix of cheap mutants. Verdicts are
+        // keyed by mutant id, not position, so this is correctness-neutral.
+        // Within a chunk, non-loop mutants still run first so a hang
+        // strands at most a couple of mutants.
+        let mut ordered: Vec<Mutant> = mutants.to_vec();
+        ordered.sort_by_key(|m| !m.in_loop);
+        let chunk = ordered.len().div_ceil((nworkers * 2).max(1)).max(1);
+        let mut specs: Vec<Vec<Mutant>> = Vec::new();
+        for chunk_mutants in ordered.chunks(chunk) {
             let mut c: Vec<Mutant> = chunk_mutants.to_vec();
             c.sort_by_key(|m| !m.in_loop);
             specs.push(c);
         }
-        let specs: Vec<&[Mutant]> = specs.iter().map(|v| v.as_slice()).collect();
-        let worker_base = self.next_worker.fetch_add(specs.len(), Ordering::Relaxed);
+        let worker_base = self.next_worker.fetch_add(nworkers, Ordering::Relaxed);
         let spawn = Arc::new(self.worker_spawn());
         let plans_ref = Arc::new(plans.clone());
         let timeout_secs = self.cfg.timeout_secs;
+        let next = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<MutantOutcome>)>();
-        let mut join_handles = Vec::with_capacity(specs.len());
-        for (idx, spec) in specs.iter().copied().enumerate() {
-            let spec_owned: Vec<Mutant> = spec.to_vec();
+        let nthreads = nworkers.min(specs.len());
+        let mut join_handles = Vec::with_capacity(nthreads);
+        for idx in 0..nthreads {
             let tx = tx.clone();
             let spawn = Arc::clone(&spawn);
             let plans = Arc::clone(&plans_ref);
+            let next = Arc::clone(&next);
             let observer = self.observer.clone();
             let worker = worker_base + idx;
+            let specs_ref: Vec<Vec<Mutant>> = specs.clone();
+            let n_mutants = mutants.len();
             join_handles.push(std::thread::spawn(move || {
-                let out =
-                    run_worker_chunk(&spec_owned, &spawn, timeout_secs, &plans, worker, &observer);
+                let mut out: Vec<MutantOutcome> = Vec::with_capacity(n_mutants);
+                loop {
+                    let ci = next.fetch_add(1, Ordering::Relaxed);
+                    if ci >= specs_ref.len() {
+                        break;
+                    }
+                    out.extend(run_worker_chunk(
+                        &specs_ref[ci],
+                        &spawn,
+                        timeout_secs,
+                        &plans,
+                        worker,
+                        &observer,
+                    ));
+                }
                 let _ = tx.send((idx, out));
             }));
         }
         drop(tx);
-        let mut by_idx: Vec<Option<Vec<MutantOutcome>>> = (0..specs.len()).map(|_| None).collect();
+        let mut by_idx: Vec<Option<Vec<MutantOutcome>>> = (0..nthreads).map(|_| None).collect();
         for (idx, out) in rx.iter() {
-            by_idx[idx] = Some(out);
+            if let Some(slot) = by_idx.get_mut(idx) {
+                *slot = Some(out);
+            }
         }
         for h in join_handles {
             let _ = h.join();
         }
         let mut outcomes = Vec::with_capacity(mutants.len());
-        for (idx, (spec, slot)) in specs.iter().zip(by_idx).enumerate() {
-            match slot {
-                Some(out) => outcomes.extend(out),
-                None => {
-                    // The worker thread panicked: nothing was reported.
-                    for m in spec.iter() {
-                        let o = outcome(m, TestVerdict::Error, "worker thread missing".into());
-                        notify_finished(
-                            &self.observer,
-                            Some(worker_base + idx),
-                            &o,
-                            0,
-                            false,
-                            None,
-                        );
-                        outcomes.push(o);
-                    }
+        let mut reported = 0usize;
+        for slot in by_idx.iter().flatten() {
+            reported += slot.len();
+            outcomes.extend(slot.iter().cloned());
+        }
+        if reported < mutants.len() {
+            // A worker thread died mid-run: synthesize Error for every
+            // mutant without an outcome so no mutant is silently dropped.
+            let done: std::collections::HashSet<u64> =
+                outcomes.iter().map(|o| o.mutant_id).collect();
+            for m in mutants {
+                if !done.contains(&m.id) {
+                    let o = outcome(m, TestVerdict::Error, "worker thread missing".into());
+                    notify_finished(&self.observer, None, &o, 0, false, None);
+                    outcomes.push(o);
                 }
             }
         }
@@ -551,23 +582,33 @@ fn run_worker_chunk(
 }
 
 fn request_line(m: &Mutant, plans: &HashMap<u64, crate::plan::DirectPlan>) -> String {
-    match plans.get(&m.id) {
+    // An "R " prefix marks a loop-body mutant: the worker enables its
+    // hang detector on the pytest path for it.
+    let body = match plans.get(&m.id) {
         Some(plan) => {
-            // Direct-exec request: D <start>:<end>:<rep>:<target> <mods_b64>
-            let mut mods = String::new();
-            for (trel, fns) in plan.test_modules.iter().zip(plan.test_functions.iter()) {
-                mods.push_str(trel);
-                mods.push('|');
-                mods.push_str(&fns.join(","));
-                mods.push('\n');
-            }
+            // Direct-exec request:
+            // D <start>:<end>:<rep>:<target> <baseline_mods_b64> <run_mods_b64>
+            // The baseline (unmutated measurement) always uses the full
+            // test set; the mutated run uses only the narrowed subset of
+            // test functions that can reach the mutated function.
+            let encode = |fns: &Vec<Vec<String>>| {
+                let mut mods = String::new();
+                for (trel, fs) in plan.test_modules.iter().zip(fns.iter()) {
+                    mods.push_str(trel);
+                    mods.push('|');
+                    mods.push_str(&fs.join(","));
+                    mods.push('\n');
+                }
+                base64(mods.as_bytes())
+            };
             format!(
-                "D {}:{}:{}:{} {}\n",
+                "D {}:{}:{}:{} {} {}\n",
                 m.start,
                 m.end,
                 base64(&m.replacement),
                 m.path,
-                base64(mods.as_bytes())
+                encode(&plan.test_functions),
+                encode(&plan.run_test_functions)
             )
         }
         None => format!(
@@ -577,6 +618,11 @@ fn request_line(m: &Mutant, plans: &HashMap<u64, crate::plan::DirectPlan>) -> St
             base64(&m.replacement),
             m.path
         ),
+    };
+    if m.in_loop {
+        format!("R {body}")
+    } else {
+        body
     }
 }
 
@@ -800,6 +846,154 @@ import muta_plugin
 sys.meta_path.insert(0, muta_plugin._MutatingFinder())
 
 
+# --- Early hang detection (never shortens --timeout) ---
+# A mutant that merely runs the same tests as the unmutated code is measured
+# once per (target, test-set) with no mutation; the mutant is then allowed
+# max(8x baseline, baseline + 0.5s) wall time and max(100x, baseline + 20000)
+# executions of its own line(s). A true hang exhausts either budget in
+# milliseconds; a slow-but-finite test is slow unmutated too, so its baseline
+# scales the budget with it. If the baseline itself exceeds --timeout,
+# detection is disabled and --timeout governs. When no baseline is available,
+# a per-frame absolute budget on mutated-file line events (only reached by a
+# single frame invocation spinning) is the fallback. The driver's --timeout
+# remains the backstop for every mutant.
+try:
+    import signal as _signal
+except Exception:
+    _signal = None
+
+
+class _HangDetected(BaseException):
+    pass
+
+
+_hung_state = {"v": False}
+_cur_line_budget = {}
+_cur_base_counts = {}
+_baseline_cache = {}
+_HANG_ABS_BUDGET = 400000
+
+
+def _hang_handler(signum, frame):
+    _hung_state["v"] = True
+    raise _HangDetected("baseline budget exceeded")
+
+
+def _arm_timer(secs):
+    if _signal is None or secs <= 0:
+        return False
+    _hung_state["v"] = False
+    try:
+        _signal.signal(_signal.SIGALRM, _hang_handler)
+        _signal.setitimer(_signal.ITIMER_REAL, secs)
+        return True
+    except Exception:
+        return False
+
+
+def _disarm_timer():
+    if _signal is not None:
+        try:
+            _signal.setitimer(_signal.ITIMER_REAL, 0)
+        except Exception:
+            pass
+
+
+def _sample_growth(_growth, frame, count, min_count):
+    """True if a frame's numeric locals are growing geometrically for a
+    sustained run of samples. A finite geometric loop (e.g. power) also
+    grows, but it reaches a bound in O(log bound) visits, so it never
+    accumulates `min_count` visits at a >=1000x magnitude increase; a
+    mutated loop whose bound vanished keeps growing past every sample.
+    Sampling inspects locals only every 64/512 line events, so it costs
+    nothing on ordinary mutants."""
+    mx = 0.0
+    for _v in frame.f_locals.values():
+        if type(_v) is int or type(_v) is float:
+            try:
+                _a = abs(_v)
+            except Exception:
+                continue
+            if _a > mx:
+                mx = _a
+    if mx <= 0:
+        return False
+    st = _growth.get(id(frame))
+    if st is None:
+        _growth[id(frame)] = [mx, mx, 0]
+        return False
+    if st[1] > 0 and mx / st[1] >= 1.3:
+        st[2] += 1
+    else:
+        st[2] = 0
+    st[1] = mx
+    return st[2] >= 3 and mx >= 1000.0 * st[0] and count >= min_count
+
+
+def _measure_baseline(target, test_specs):
+    """Run the planned tests once, unmutated. Return (duration, line counts
+    in the target file) or None if unreliable / slower than --timeout."""
+    try:
+        purge()
+        os.environ.pop("MUTA_TARGET", None)
+        os.environ.pop("MUTA_EDIT", None)
+        import importlib
+        mod = importlib.import_module(target_stem(target))
+        cf = getattr(mod, "__file__", None)
+        if not cf:
+            return None
+        cf = os.path.realpath(cf)
+        counts = {}
+
+        def _btrace(frame, event, arg):
+            if event == "call":
+                return _btrace
+            if event == "line" and frame.f_code.co_filename == cf:
+                counts[frame.f_lineno] = counts.get(frame.f_lineno, 0) + 1
+            return _btrace
+
+        _arm_timer(timeout_secs)
+        t0 = time.monotonic()
+        try:
+            for tmod_rel, fnames in test_specs:
+                tmod_name = tmod_rel[:-3].replace("/", ".") if tmod_rel.endswith(".py") else tmod_rel.replace("/", ".")
+                try:
+                    tmod = importlib.import_module(tmod_name)
+                except BaseException:
+                    continue
+                for fname in fnames:
+                    fn = getattr(tmod, fname, None)
+                    if not callable(fn):
+                        continue
+                    try:
+                        sys.settrace(_btrace)
+                        try:
+                            fn()
+                        finally:
+                            sys.settrace(None)
+                    except BaseException:
+                        if _hung_state["v"]:
+                            raise _HangDetected("baseline too slow")
+        except _HangDetected:
+            return None
+        finally:
+            _disarm_timer()
+            try:
+                sys.settrace(None)
+            except Exception:
+                pass
+        return (time.monotonic() - t0, counts)
+    except BaseException:
+        return None
+
+
+def _get_baseline(target, mods_b64, test_specs):
+    key = (target, mods_b64)
+    if key not in _baseline_cache:
+        _baseline_cache[key] = _measure_baseline(target, test_specs)
+    return _baseline_cache[key]
+
+
 # realpath cache: purge() calls os.path.realpath per sys.modules entry and
 # per path_importer_cache key on EVERY mutant; the paths are stable, so
 # memoising them removes most of the syscall cost. Bounded: project trees
@@ -820,27 +1014,69 @@ def _rp(p):
 
 
 def purge():
-    rootreal = _rp(root) + os.sep
+    rootreal = _rp(root)
+    prefix = rootreal + os.sep
     for name in list(sys.modules):
         mod = sys.modules.get(name)
         f = getattr(mod, "__file__", None)
         if f:
-            if _rp(f).startswith(rootreal):
+            r = _rp(f)
+            if r.startswith(prefix) or r == rootreal:
                 del sys.modules[name]
-    rootreal2 = _rp(root)
-    for name in list(sys.modules):
-        mod = sys.modules.get(name)
-        f = getattr(mod, "__file__", None)
-        if f:
-            if _rp(f) == rootreal2:
-                del sys.modules[name]
-    rootreal3 = _rp(root)
     for key in list(sys.path_importer_cache):
-        if _rp(key).startswith(rootreal3):
+        if _rp(key).startswith(rootreal):
             del sys.path_importer_cache[key]
 
 
+def _parse_mods(mods_b64):
+    specs = []
+    for _ln in base64.b64decode(mods_b64).decode().splitlines():
+        if not _ln or "|" not in _ln:
+            continue
+        _trel, _fnames = _ln.split("|", 1)
+        specs.append((_trel, _fnames.split(",") if _fnames else []))
+    return specs
+
+
 def run_direct(req):
+    global _cur_line_budget, _cur_base_counts
+    start, end, rep_b64, target, baseline_b64, run_b64 = req
+    mut_lines = set()
+    test_specs = []
+    try:
+        src_bytes = open(os.path.join(root, target), "rb").read()
+        mut_lines = set()
+        ln = src_bytes[:start].count(b"\n") + 1
+        ln_end = src_bytes[:end].count(b"\n") + 1
+        for l in range(ln, ln_end + 1):
+            mut_lines.add(l)
+        test_specs = _parse_mods(run_b64)
+        base = _get_baseline(target, baseline_b64, _parse_mods(baseline_b64))
+    except Exception:
+        base = None
+    _hung_state["v"] = False
+    _cur_line_budget = {}
+    _cur_base_counts = {}
+    if base is not None:
+        dur, counts = base
+        _cur_base_counts = counts
+        _cur_line_budget = {
+            l: max(100 * counts.get(l, 0), counts.get(l, 0) + 20000)
+            for l in mut_lines
+        }
+        budget = max(8.0 * dur, dur + 0.25)
+        if budget < timeout_secs:
+            _arm_timer(budget)
+    try:
+        res = _run_direct_body(req, mut_lines, test_specs)
+    finally:
+        _disarm_timer()
+    if _hung_state["v"]:
+        return (3, "direct: baseline budget exceeded (--timeout %gs)" % timeout_secs)
+    return res
+
+
+def _run_direct_body(req, mut_lines, test_specs):
     """Direct-exec one mutant; return (verdict_code, detail) or None to fall
     back to the pytest path.
 
@@ -852,7 +1088,7 @@ def run_direct(req):
     only emitted when a line event inside the mutated file fired at the
     mutant's line while inside a test frame. Otherwise fall back, never guess.
     """
-    start, end, rep_b64, target, mods_b64 = req
+    start, end, rep_b64, target, _baseline_b64, _run_b64 = req
     _dbg = os.environ.get("MUTA_WORKER_DEBUG_LOG", "")
     def _logf(reason):
         if _dbg:
@@ -886,19 +1122,6 @@ def run_direct(req):
             _logf("no-file")
             return None
         cf = os.path.realpath(cf)
-        # mutant line(s): the edit spans [start, end); map to line numbers.
-        src_bytes = open(os.path.join(root, target), "rb").read()
-        mut_lines = set()
-        ln = src_bytes[:start].count(b"\n") + 1
-        ln_end = src_bytes[:end].count(b"\n") + 1
-        for l in range(ln, ln_end + 1):
-            mut_lines.add(l)
-        test_specs = []
-        for _ln in base64.b64decode(mods_b64).decode().splitlines():
-            if not _ln or "|" not in _ln:
-                continue
-            _trel, _fnames = _ln.split("|", 1)
-            test_specs.append((_trel, _fnames.split(",") if _fnames else []))
         canary = {"fired": False}
         for tmod_rel, fnames in test_specs:
             tmod_name = tmod_rel[:-3].replace("/", ".") if tmod_rel.endswith(".py") else tmod_rel.replace("/", ".")
@@ -916,7 +1139,11 @@ def run_direct(req):
                     return None
                 fired = {"v": False}
 
-                def _trace(frame, event, arg, _fired=fired, _cf=cf):
+                _line_counts = {}
+                _frame_counts = {}
+                _growth = {}
+
+                def _trace(frame, event, arg, _fired=fired, _cf=cf, _counts=_line_counts, _frames=_frame_counts, _growth=_growth):
                     if event == "call":
                         return _trace
                     if event == "line":
@@ -924,8 +1151,28 @@ def run_direct(req):
                         # produced for the module (same import machinery, same
                         # root), so a direct string compare is safe and avoids
                         # a realpath syscall per line event (~10x cheaper).
-                        if frame.f_code.co_filename == _cf and frame.f_lineno in mut_lines:
-                            _fired["v"] = True
+                        if frame.f_code.co_filename == _cf:
+                            if frame.f_lineno in mut_lines:
+                                _fired["v"] = True
+                                if _cur_line_budget:
+                                    c = _counts.get(frame.f_lineno, 0) + 1
+                                    _counts[frame.f_lineno] = c
+                                    if c > _cur_line_budget.get(frame.f_lineno, 20000):
+                                        _hung_state["v"] = True
+                                        raise _HangDetected("line budget")
+                                    if c % 64 == 0 and _sample_growth(_growth, frame, c, max(20 * _cur_base_counts.get(frame.f_lineno, 0), 256)):
+                                        _hung_state["v"] = True
+                                        raise _HangDetected("geometric growth")
+                            if not _cur_line_budget:
+                                # No baseline: per-frame absolute budget on
+                                # mutated-file line events.
+                                n = _frames.get(id(frame), 0) + 1
+                                if n > _HANG_ABS_BUDGET:
+                                    _hung_state["v"] = True
+                                    raise _HangDetected("absolute budget")
+                                _frames[id(frame)] = n
+                    elif event == "return":
+                        _frames.pop(id(frame), None)
                     return _trace
 
                 try:
@@ -935,7 +1182,9 @@ def run_direct(req):
                             fn()
                         finally:
                             sys.settrace(None)
-                except BaseException:
+                except BaseException as _e:
+                    if _hung_state["v"] or isinstance(_e, _HangDetected):
+                        return (3, "direct: baseline budget exceeded (--timeout %gs)" % timeout_secs)
                     # test failure under mutation == killed, but only if the
                     # canary proves the mutated line ran.
                     if fired["v"]:
@@ -951,6 +1200,8 @@ def run_direct(req):
             return None
         return (0, "direct: tests passed (canary fired)")
     except BaseException as e:
+        if _hung_state["v"] or isinstance(e, _HangDetected):
+            return (3, "direct: baseline budget exceeded (--timeout %gs)" % timeout_secs)
         _logf("exception %r" % (e,))
         return None
 
@@ -966,7 +1217,7 @@ def target_stem(target):
     return stem
 
 
-def run_pytest(start, end, rep_b64, target):
+def run_pytest(start, end, rep_b64, target, risky=False):
     os.environ["MUTA_TARGET"] = target
     os.environ["MUTA_EDIT"] = "%d:%d:%s" % (start, end, rep_b64)
     purge()
@@ -974,15 +1225,61 @@ def run_pytest(start, end, rep_b64, target):
     import contextlib as _cl
     buf = _io.StringIO()
     t0 = time.time()
+    _hung_state["v"] = False
+    _htrace = None
+    if risky:
+        # Loop-body mutant on the pytest path: trace only this mutant and
+        # abort a single frame invocation spinning in the mutated file.
+        # co_filename is spec.origin, which may be relative or absolute.
+        _cf = os.path.join(root, target)
+        _cfs = {_cf, target, os.path.realpath(_cf), os.path.abspath(_cf)}
+        _frames = {}
+        _growth = {}
+        _seen = {"max": 0, "cf": None}
+
+        def _htrace(frame, event, arg, _cfs=_cfs, _frames=_frames, _seen=_seen, _growth=_growth):
+            if event == "call":
+                return _htrace
+            if event == "line" and frame.f_code.co_filename in _cfs:
+                _seen["cf"] = frame.f_code.co_filename
+                n = _frames.get(id(frame), 0) + 1
+                if n > _seen["max"]:
+                    _seen["max"] = n
+                if n > _HANG_ABS_BUDGET:
+                    _hung_state["v"] = True
+                    raise _HangDetected("pytest absolute budget")
+                _frames[id(frame)] = n
+                if n % 512 == 0 and _sample_growth(_growth, frame, n, 2048):
+                    _hung_state["v"] = True
+                    raise _HangDetected("pytest geometric growth")
+            elif event == "return":
+                _frames.pop(id(frame), None)
+            return _htrace
+
     # Fresh finder per mutant: the module-level one is one-shot (_done) and
     # would run unmutated code for the 2nd+ mutant in this worker.
     finder = muta_plugin._MutatingFinder()
     sys.meta_path.insert(0, finder)
     try:
         with _cl.redirect_stdout(buf), _cl.redirect_stderr(buf):
-            import pytest
-            code = int(pytest.main(test_args + ["-p", "no:cacheprovider", "-p", "no:unraisableexception", "-q", "--no-header", "-x", "--tb=no"]))
+            if _htrace is not None:
+                sys.settrace(_htrace)
+            try:
+                import pytest
+                # --assert=plain: assertion rewriting only improves failure
+                # messages, never pass/fail, and its per-import recompilation
+                # of every purged test module costs ~50ms on the first
+                # pytest.main of a worker. Plain asserts still raise.
+                code = int(pytest.main(test_args + ["-p", "no:cacheprovider", "-p", "no:unraisableexception", "--assert=plain", "-q", "--no-header", "-x", "--tb=no"]))
+            finally:
+                sys.settrace(None)
+    except _HangDetected:
+        print("OK 3 pytest: hang detected (absolute budget, --timeout %gs)" % timeout_secs, flush=True)
+        return 3
     except BaseException as e:
+        if _hung_state["v"]:
+            print("OK 3 pytest: hang detected (absolute budget, --timeout %gs)" % timeout_secs, flush=True)
+            return 3
         print("ERR pytest crashed: %r\n%s" % (e, buf.getvalue()[-1500:]), flush=True)
         return None
     finally:
@@ -990,6 +1287,11 @@ def run_pytest(start, end, rep_b64, target):
             sys.meta_path.remove(sys.meta_path[0])
         except (ValueError, IndexError):
             pass
+    if _hung_state["v"]:
+        # pytest swallowed the trace exception as a test failure; the
+        # budget, not the failure, is the verdict.
+        print("OK 3 pytest: hang detected (absolute budget, --timeout %gs)" % timeout_secs, flush=True)
+        return 3
     detail = buf.getvalue()
     status = finder.status()
     if status == "not-applied":
@@ -1015,22 +1317,28 @@ def run_one():
     line = line.strip()
     if not line:
         return run_one()
+    risky = False
+    if line.startswith("R "):
+        # Loop-body mutant: enable the hang detector on the pytest path.
+        risky = True
+        line = line[2:]
     try:
         if line.startswith("D "):
-            # direct-exec request: D <start>:<end>:<rep_b64>:<target> <mods_b64>
-            head, mods_b64 = line[2:].split(" ", 1)
+            # direct-exec request:
+            # D <start>:<end>:<rep_b64>:<target> <baseline_mods_b64> <run_mods_b64>
+            head, baseline_b64, run_b64 = line[2:].split(" ", 2)
             fields = head.split(":", 3)
             start = int(fields[0])
             end = int(fields[1])
             rep_b64 = fields[2]
             target = fields[3] if len(fields) > 3 else ""
-            res = run_direct((start, end, rep_b64, target, mods_b64))
+            res = run_direct((start, end, rep_b64, target, baseline_b64, run_b64))
             if res is None:
                 # fallback: full pytest path for this mutant
                 if os.environ.get("MUTA_WORKER_DEBUG"):
                     with open(os.environ.get("MUTA_WORKER_DEBUG_LOG", "/dev/null"), "a") as _f:
                         _f.write("fallback %d:%d\n" % (start, end))
-                run_pytest(start, end, rep_b64, target)
+                run_pytest(start, end, rep_b64, target, risky)
             else:
                 code, detail = res
                 if os.environ.get("MUTA_WORKER_DEBUG"):
@@ -1047,7 +1355,7 @@ def run_one():
     except Exception as e:
         print("ERR bad request: %r" % (e,), flush=True)
         return None
-    run_pytest(start, end, rep_b64, target)
+    run_pytest(start, end, rep_b64, target, risky)
     return None
 
 
