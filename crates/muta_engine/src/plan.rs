@@ -115,7 +115,7 @@ struct TestFn {
     qualified: Vec<String>,
 }
 
-struct TestFileInfo {
+pub struct TestFileInfo {
     /// module-level test functions in source order
     functions: Vec<TestFn>,
     /// imported bindings: local name -> dotted module path (e.g. "pytest")
@@ -208,7 +208,7 @@ fn scan_function(src: &[u8], fbody: Node<'_>, tf: &mut TestFn) {
                 if let Some(fname) = n.named_child(0)
                     && let Some(d) = dotted(fname, src)
                 {
-                        match d.rfind('.') {
+                    match d.rfind('.') {
                         // qualified call (pkg.mod.fn / obj.method): keep the
                         // full dotted name; narrowing uses its last segment.
                         Some(i) => {
@@ -245,8 +245,18 @@ fn scan_function(src: &[u8], fbody: Node<'_>, tf: &mut TestFn) {
 
 /// Bare call names whose effect the static call closure cannot see.
 const DYNAMIC_CALLS: &[&str] = &[
-    "getattr", "setattr", "delattr", "eval", "exec", "globals", "locals", "vars",
-    "compile", "__import__", "breakpoint", "hasattr",
+    "getattr",
+    "setattr",
+    "delattr",
+    "eval",
+    "exec",
+    "globals",
+    "locals",
+    "vars",
+    "compile",
+    "__import__",
+    "breakpoint",
+    "hasattr",
 ];
 
 /// True if the subtree contains a construct that can reach code, or mutate
@@ -286,7 +296,7 @@ fn subtree_has_dynamic(src: &[u8], node: Node<'_>) -> bool {
 /// True for a literal that cannot be mutated through a reference:
 /// numbers, strings, booleans, `None`, unary +/- on a number, and tuples
 /// of such values. Lists/dicts/sets/calls/names are shared state.
-fn is_immutable_literal(src: &[u8], node: Node<'_>) -> bool {
+fn is_immutable_literal(_src: &[u8], node: Node<'_>) -> bool {
     match node.kind() {
         "integer" | "float" | "string" | "true" | "false" | "none" => true,
         "unary_expression" => {
@@ -300,11 +310,11 @@ fn is_immutable_literal(src: &[u8], node: Node<'_>) -> bool {
         "tuple" | "tuple_pattern" => {
             let mut c = node.walk();
             node.named_children(&mut c)
-                .all(|ch| is_immutable_literal(src, ch))
+                .all(|ch| is_immutable_literal(_src, ch))
         }
         "parenthesized_expression" => node
             .named_child(0)
-            .is_some_and(|ch| is_immutable_literal(src, ch)),
+            .is_some_and(|ch| is_immutable_literal(_src, ch)),
         _ => false,
     }
 }
@@ -325,8 +335,19 @@ fn root_identifier(node: Node<'_>, src: &[u8]) -> Option<String> {
 
 /// Method names that mutate their receiver in place.
 const MUTATING_METHODS: &[&str] = &[
-    "append", "extend", "insert", "pop", "remove", "clear", "update", "add",
-    "discard", "sort", "reverse", "setdefault", "popitem",
+    "append",
+    "extend",
+    "insert",
+    "pop",
+    "remove",
+    "clear",
+    "update",
+    "add",
+    "discard",
+    "sort",
+    "reverse",
+    "setdefault",
+    "popitem",
 ];
 
 /// Collect names bound *inside* one function (excluding nested defs/classes,
@@ -335,9 +356,7 @@ const MUTATING_METHODS: &[&str] = &[
 /// mutating a parameter mutates the caller's object.
 fn collect_local_names(src: &[u8], fn_node: Node<'_>) -> HashSet<String> {
     let mut out = HashSet::new();
-    let mut stack: Vec<Node<'_>> = fn_node
-        .children(&mut fn_node.walk())
-        .collect();
+    let mut stack: Vec<Node<'_>> = fn_node.children(&mut fn_node.walk()).collect();
     while let Some(n) = stack.pop() {
         match n.kind() {
             "function_definition" | "class_definition" => {
@@ -367,8 +386,7 @@ fn collect_local_names(src: &[u8], fn_node: Node<'_>) -> HashSet<String> {
                         for part in ch.named_children(&mut c2) {
                             if matches!(
                                 part.kind(),
-                                "identifier" | "tuple_pattern" | "list_pattern"
-                                    | "starred_pattern"
+                                "identifier" | "tuple_pattern" | "list_pattern" | "starred_pattern"
                             ) {
                                 collect_pattern_names(src, part, &mut out);
                             }
@@ -386,10 +404,10 @@ fn collect_local_names(src: &[u8], fn_node: Node<'_>) -> HashSet<String> {
             "except_clause" => {
                 let mut c = n.walk();
                 for ch in n.named_children(&mut c) {
-                    if ch.kind() == "identifier" {
-                        if let Some(name) = text(src, ch) {
-                            out.insert(name.to_string());
-                        }
+                    if ch.kind() == "identifier"
+                        && let Some(name) = text(src, ch)
+                    {
+                        out.insert(name.to_string());
                     }
                 }
             }
@@ -440,9 +458,7 @@ fn fn_is_narrowable(src: &[u8], fn_node: Node<'_>) -> bool {
         return false;
     }
     let locals = collect_local_names(src, fn_node);
-    let mut stack: Vec<Node<'_>> = fn_node
-        .children(&mut fn_node.walk())
-        .collect();
+    let mut stack: Vec<Node<'_>> = fn_node.children(&mut fn_node.walk()).collect();
     while let Some(n) = stack.pop() {
         match n.kind() {
             "function_definition" | "class_definition" => continue,
@@ -523,7 +539,9 @@ fn import_is_pure(src: &[u8], node: Node<'_>) -> bool {
             match first {
                 Some(m) if m.kind() == "dotted_name" => text(src, m).is_some_and(|modname| {
                     modname == "__future__"
-                        || PURE_IMPORTS.iter().any(|m| modname == *m || modname.starts_with(&format!("{m}.")))
+                        || PURE_IMPORTS
+                            .iter()
+                            .any(|m| modname == *m || modname.starts_with(&format!("{m}.")))
                 }),
                 _ => false,
             }
@@ -585,9 +603,7 @@ fn module_is_narrowable(src: &[u8], tree: &tree_sitter::Tree) -> bool {
     // nested function definitions anywhere in the module
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
-        if n.kind() == "function_definition"
-            && !fns.iter().any(|f| f.id() == n.id())
-        {
+        if n.kind() == "function_definition" && !fns.iter().any(|f| f.id() == n.id()) {
             fns.push(n);
         }
         let mut c = n.walk();
@@ -717,144 +733,144 @@ pub fn plan_direct(
                 has_mutable_top_level: false,
             };
             // module-level imports
-        let mut cursor = root.walk();
-        for child in root.children(&mut cursor) {
-            match child.kind() {
-                "import_statement" => {
-                    // `import a.b.c` binds local name `c` to module a.b.c
-                    let mut c2 = child.walk();
-                    for imp in child.named_children(&mut c2) {
-                        if let Some(dn) = imp.named_child(0)
-                            && let Some(full) = dotted_import(dn, &sf.bytes)
-                        {
+            let mut cursor = root.walk();
+            for child in root.children(&mut cursor) {
+                match child.kind() {
+                    "import_statement" => {
+                        // `import a.b.c` binds local name `c` to module a.b.c
+                        let mut c2 = child.walk();
+                        for imp in child.named_children(&mut c2) {
+                            if let Some(dn) = imp.named_child(0)
+                                && let Some(full) = dotted_import(dn, &sf.bytes)
+                            {
+                                let local = full.rsplit('.').next().unwrap_or(&full).to_string();
+                                info.imports.insert(local, full);
+                            }
+                        }
+                    }
+                    "import_from_statement" => {
+                        // `from m import x, y` / `from . import x` (relative: skip)
+                        let mut w = child.walk();
+                        let mut parts = child.named_children(&mut w);
+                        let first = parts.next();
+                        if matches!(first, Some(m) if m.kind() == "relative_import") {
+                            info.has_relative_import = true;
+                        }
+                        let modname = match first {
+                            Some(m) if m.kind() == "dotted_name" => {
+                                text(&sf.bytes, m).map(|s| s.to_string())
+                            }
+                            _ => None,
+                        };
+                        let Some(modname) = modname else { continue };
+                        // `from m import *`: tree-sitter models the star as a
+                        // named `wildcard_import` node. The test module can then
+                        // reference ANY public name of m, so record the module as
+                        // a wildcard importer (reachability still checked per mutant).
+                        let mut c3 = child.walk();
+                        for ch in child.children(&mut c3) {
+                            if ch.kind() == "wildcard_import" {
+                                info.wildcard_imports.push(modname.clone());
+                                break;
+                            }
+                        }
+                        for imp in parts {
+                            if imp.kind() != "dotted_name" {
+                                continue;
+                            }
+                            let Some(full) = dotted_import(imp, &sf.bytes) else {
+                                continue;
+                            };
                             let local = full.rsplit('.').next().unwrap_or(&full).to_string();
-                            info.imports.insert(local, full);
+                            info.from_imports
+                                .insert(local.clone(), (modname.clone(), full));
+                            // The test body references the LOCAL binding name;
+                            // resolve it against the test module namespace at run
+                            // time (the mutated module is imported under its real
+                            // name), so only the module name matters for planning.
                         }
                     }
-                }
-                "import_from_statement" => {
-                    // `from m import x, y` / `from . import x` (relative: skip)
-                    let mut w = child.walk();
-                    let mut parts = child.named_children(&mut w);
-                    let first = parts.next();
-                    if matches!(first, Some(m) if m.kind() == "relative_import") {
-                        info.has_relative_import = true;
-                    }
-                    let modname = match first {
-                        Some(m) if m.kind() == "dotted_name" => {
-                            text(&sf.bytes, m).map(|s| s.to_string())
-                        }
-                        _ => None,
-                    };
-                    let Some(modname) = modname else { continue };
-                    // `from m import *`: tree-sitter models the star as a
-                    // named `wildcard_import` node. The test module can then
-                    // reference ANY public name of m, so record the module as
-                    // a wildcard importer (reachability still checked per mutant).
-                    let mut c3 = child.walk();
-                    for ch in child.children(&mut c3) {
-                        if ch.kind() == "wildcard_import" {
-                            info.wildcard_imports.push(modname.clone());
-                            break;
-                        }
-                    }
-                    for imp in parts {
-                        if imp.kind() != "dotted_name" {
-                            continue;
-                        }
-                        let Some(full) = dotted_import(imp, &sf.bytes) else {
+                    "function_definition" => {
+                        let name_node = match child.child_by_field_name("name") {
+                            Some(n) => n,
+                            None => continue,
+                        };
+                        let Some(name) = text(&sf.bytes, name_node) else {
                             continue;
                         };
-                        let local = full.rsplit('.').next().unwrap_or(&full).to_string();
-                        info.from_imports
-                            .insert(local.clone(), (modname.clone(), full));
-                        // The test body references the LOCAL binding name;
-                        // resolve it against the test module namespace at run
-                        // time (the mutated module is imported under its real
-                        // name), so only the module name matters for planning.
-                    }
-                }
-                "function_definition" => {
-                    let name_node = match child.child_by_field_name("name") {
-                        Some(n) => n,
-                        None => continue,
-                    };
-                    let Some(name) = text(&sf.bytes, name_node) else {
-                        continue;
-                    };
-                    let mut tf = TestFn {
-                        name: name.to_string(),
-                        local_defs: HashMap::new(),
-                        callees: Vec::new(),
-                        external: Vec::new(),
-                        qualified: Vec::new(),
-                    };
-                    scan_function(&sf.bytes, child, &mut tf);
-                    if subtree_has_dynamic(&sf.bytes, child) {
-                        info.has_dynamic = true;
-                    }
-                    info.all_functions.insert(name.to_string(), tf);
-                    if !name.starts_with("test") {
-                        continue;
-                    }
-                    // reject decorators and parameters (pytest-only features)
-                    let has_decorator = child
-                        .named_child(0)
-                        .map(|c| c.kind() == "decorator")
-                        .unwrap_or(false);
-                    if has_decorator {
-                        continue;
-                    }
-                    let params = child.child_by_field_name("parameters");
-                    if let Some(p) = params {
-                        let nparams = p.named_child_count();
-                        if nparams > 0 {
+                        let mut tf = TestFn {
+                            name: name.to_string(),
+                            local_defs: HashMap::new(),
+                            callees: Vec::new(),
+                            external: Vec::new(),
+                            qualified: Vec::new(),
+                        };
+                        scan_function(&sf.bytes, child, &mut tf);
+                        if subtree_has_dynamic(&sf.bytes, child) {
+                            info.has_dynamic = true;
+                        }
+                        info.all_functions.insert(name.to_string(), tf);
+                        if !name.starts_with("test") {
                             continue;
                         }
-                    }
-                    info.functions.push(info.all_functions[name].clone());
-                }
-                _ => {
-                    if child.kind() == "class_definition" {
-                        info.has_class = true;
-                        continue;
-                    }
-                    // Shared mutable top-level state makes tests
-                    // order-dependent: only plain immutable constants may
-                    // be narrowed past.
-                    if matches!(
-                        child.kind(),
-                        "assignment" | "augmented_assignment" | "delete_statement"
-                    ) {
-                        let plain_const = child.kind() == "assignment"
-                            && child
-                                .child_by_field_name("left")
-                                .is_some_and(|l| l.kind() == "identifier")
-                            && child
-                                .child_by_field_name("right")
-                                .is_some_and(|r| is_immutable_literal(&sf.bytes, r));
-                        if !plain_const {
-                            info.has_mutable_top_level = true;
+                        // reject decorators and parameters (pytest-only features)
+                        let has_decorator = child
+                            .named_child(0)
+                            .map(|c| c.kind() == "decorator")
+                            .unwrap_or(false);
+                        if has_decorator {
+                            continue;
                         }
-                    }
-                    // Any other top-level statement (assignment, bare
-                    // expression, if, ...) containing a call may bake a
-                    // mutated result into module state at import time.
-                    let mut stack = vec![child];
-                    while let Some(n) = stack.pop() {
-                        if n.kind() == "call" {
-                            info.has_top_level_calls = true;
-                            break;
+                        let params = child.child_by_field_name("parameters");
+                        if let Some(p) = params {
+                            let nparams = p.named_child_count();
+                            if nparams > 0 {
+                                continue;
+                            }
                         }
-                        let mut c = n.walk();
-                        for ch in n.children(&mut c) {
-                            stack.push(ch);
+                        info.functions.push(info.all_functions[name].clone());
+                    }
+                    _ => {
+                        if child.kind() == "class_definition" {
+                            info.has_class = true;
+                            continue;
+                        }
+                        // Shared mutable top-level state makes tests
+                        // order-dependent: only plain immutable constants may
+                        // be narrowed past.
+                        if matches!(
+                            child.kind(),
+                            "assignment" | "augmented_assignment" | "delete_statement"
+                        ) {
+                            let plain_const = child.kind() == "assignment"
+                                && child
+                                    .child_by_field_name("left")
+                                    .is_some_and(|l| l.kind() == "identifier")
+                                && child
+                                    .child_by_field_name("right")
+                                    .is_some_and(|r| is_immutable_literal(&sf.bytes, r));
+                            if !plain_const {
+                                info.has_mutable_top_level = true;
+                            }
+                        }
+                        // Any other top-level statement (assignment, bare
+                        // expression, if, ...) containing a call may bake a
+                        // mutated result into module state at import time.
+                        let mut stack = vec![child];
+                        while let Some(n) = stack.pop() {
+                            if n.kind() == "call" {
+                                info.has_top_level_calls = true;
+                                break;
+                            }
+                            let mut c = n.walk();
+                            for ch in n.children(&mut c) {
+                                stack.push(ch);
+                            }
                         }
                     }
                 }
             }
-        }
-        Some((rel.clone(), info))
+            Some((rel.clone(), info))
         })
         .collect();
     let test_infos: HashMap<String, TestFileInfo> = scanned.into_iter().collect();
@@ -936,7 +952,7 @@ pub fn plan_direct(
 /// target module plus every test module it names, parsed ONCE. The old code
 /// re-parsed the target and every test file for each distinct enclosing
 /// function, which dominated planning time on multi-function modules.
-struct ParsedFiles {
+pub struct ParsedFiles {
     files: HashMap<String, SourceFile>,
     trees: HashMap<String, tree_sitter::Tree>,
 }
@@ -1050,11 +1066,7 @@ pub fn mutant_line_is_reachable(
 /// True if the mutant's line is inside a function of the mutated module that
 /// the test module imports (`from M import f` where f is that function, or
 /// `import M` + qualified call). This is the common flat-test shape.
-fn mutant_line_via_import(
-    parsed: &ParsedFiles,
-    plan: &DirectPlan,
-    mutant_line: usize,
-) -> bool {
+fn mutant_line_via_import(parsed: &ParsedFiles, plan: &DirectPlan, mutant_line: usize) -> bool {
     let Some((bytes, tree)) = parsed.get(&plan.module_rel) else {
         return false;
     };
@@ -1202,7 +1214,10 @@ fn tree_has_top_level_calls(tree: &tree_sitter::Tree) -> bool {
     for child in tree.root_node().children(&mut c) {
         if matches!(
             child.kind(),
-            "import_statement" | "import_from_statement" | "function_definition" | "class_definition"
+            "import_statement"
+                | "import_from_statement"
+                | "function_definition"
+                | "class_definition"
         ) {
             continue;
         }
@@ -1272,6 +1287,7 @@ fn fn_reaches_enc(
 /// therefore only allowed when the target module is provably pure and
 /// stateless and every test module is independent and non-dynamic; any
 /// doubt keeps that module's full set, so narrowing can only cost time.
+#[allow(clippy::too_many_arguments)]
 fn narrowed_functions(
     plan: &DirectPlan,
     enc: &str,
@@ -1296,8 +1312,8 @@ fn narrowed_functions(
             .chain(info.from_imports.values().map(|(m, _)| m))
             .chain(info.wildcard_imports.iter())
             .any(|m| {
-                let is_target = m == &plan.module_name
-                    || m.starts_with(&format!("{}.", plan.module_name));
+                let is_target =
+                    m == &plan.module_name || m.starts_with(&format!("{}.", plan.module_name));
                 !is_target
                     && (source_dotted.contains(m)
                         || source_dotted
@@ -1356,7 +1372,9 @@ pub fn plan_for_mutants(
     let mut files: HashMap<String, SourceFile> = HashMap::new();
     for plan in plans.values() {
         if let Some(sf) = sources.get(plan.module_rel.as_str()) {
-            files.entry(plan.module_rel.clone()).or_insert_with(|| sf.clone());
+            files
+                .entry(plan.module_rel.clone())
+                .or_insert_with(|| sf.clone());
         }
         for trel in &plan.test_modules {
             if files.contains_key(trel) {
@@ -1381,7 +1399,11 @@ pub fn plan_for_mutants(
     // Dotted names of every mutated (non-test) source and every test module,
     // for the imports-other-module narrowing guard.
     let dotted_of = |rel: &str| -> String {
-        let stem = rel.rsplit('/').next().unwrap_or(rel).trim_end_matches(".py");
+        let stem = rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(rel)
+            .trim_end_matches(".py");
         let parent = rel.rfind('/').map(|i| &rel[..i]).unwrap_or("");
         if parent.is_empty() {
             stem.to_string()
@@ -1389,8 +1411,7 @@ pub fn plan_for_mutants(
             format!("{parent}.{stem}")
         }
     };
-    let source_dotted: HashSet<String> =
-        sources.keys().map(|k| dotted_of(k)).collect();
+    let source_dotted: HashSet<String> = sources.keys().map(|k| dotted_of(k)).collect();
     let test_dotted: HashSet<String> = test_infos.keys().map(|k| dotted_of(k)).collect();
     for (rel, tree) in &parsed.trees {
         if !sources.contains_key(rel.as_str()) {
@@ -1443,7 +1464,7 @@ pub fn plan_for_mutants(
         if !operator_is_directable(m.operator) || !plans.contains_key(m.path.as_ref()) {
             continue;
         }
-        let Some((bytes, tree)) = parsed.get(&m.path.to_string()) else {
+        let Some((bytes, tree)) = parsed.get(m.path.as_ref()) else {
             continue;
         };
         let fns = fn_cache.entry(m.path.to_string()).or_insert_with(|| {
@@ -1487,24 +1508,27 @@ pub fn plan_for_mutants(
         .iter()
         .filter_map(|m| plans.get(m.path.as_ref()).map(|p| (m.id, p)))
         .collect();
-    let results: Vec<(Vec<u64>, bool, Option<Vec<Vec<String>>>)> = groups
+    type NarrowOutcome = (Vec<u64>, bool, Option<Vec<Vec<String>>>);
+    let results: Vec<NarrowOutcome> = groups
         .par_iter()
         .map(|(rel, enc, start_line, ids)| {
             let plan = &plans[rel];
             let reachable = mutant_line_is_reachable(&parsed, plan, *start_line)
                 || mutant_line_via_import(&parsed, plan, *start_line);
-            let narrowed = reachable.then(|| {
-                narrowed_functions(
-                    plan,
-                    enc,
-                    &test_infos,
-                    target_top_calls.get(rel).copied().unwrap_or(true),
-                    target_narrowable.get(rel).copied().unwrap_or(false),
-                    &source_graph,
-                    &source_dotted,
-                    &test_dotted,
-                )
-            }).flatten();
+            let narrowed = reachable
+                .then(|| {
+                    narrowed_functions(
+                        plan,
+                        enc,
+                        &test_infos,
+                        target_top_calls.get(rel).copied().unwrap_or(true),
+                        target_narrowable.get(rel).copied().unwrap_or(false),
+                        &source_graph,
+                        &source_dotted,
+                        &test_dotted,
+                    )
+                })
+                .flatten();
             (ids.clone(), reachable, narrowed)
         })
         .collect();

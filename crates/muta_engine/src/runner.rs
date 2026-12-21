@@ -619,11 +619,7 @@ fn request_line(m: &Mutant, plans: &HashMap<u64, crate::plan::DirectPlan>) -> St
             m.path
         ),
     };
-    if m.in_loop {
-        format!("R {body}")
-    } else {
-        body
-    }
+    if m.in_loop { format!("R {body}") } else { body }
 }
 
 /// One worker process serving `slice` in order. Returns the verdicts it
