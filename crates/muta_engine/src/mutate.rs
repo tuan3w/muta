@@ -70,10 +70,9 @@ pub struct Mutant {
     pub col: u32,
     /// True when the mutated byte range lies inside a `while`/`for` loop body
     /// (or a loop condition). Mutations here can change loop termination and
-    /// hang; the scheduler runs them last within a worker batch so a hang does
-    /// not strand cheaper mutants behind it (measured ~0.44s tail on the
-    /// benchmark fixture). Purely a scheduling hint: verdicts are keyed by id,
-    /// so order is correctness-neutral.
+    /// hang; the scheduler runs them first so a hang overlaps with the rest of
+    /// the work. Purely a scheduling hint: verdicts are keyed by id, so order
+    /// is correctness-neutral.
     pub in_loop: bool,
 }
 
@@ -445,9 +444,9 @@ fn number_literal_variant(src: &[u8], node: tree_sitter::Node<'_>) -> Option<Raw
         // -5 -> 5 : drop the sign
         return Some((s, e, t[1..].to_vec(), Operator::NumberLiteral));
     }
-    // integer literals: replace with 0 and 1 -> pick 0 (cheaper, more kills)
     if node.kind() == "integer" {
-        if t == b"0" {
+        // 1 -> 1 would be the original program: a survivor no test can kill.
+        if t == b"0" || t == b"1" {
             return None;
         }
         return Some((s, e, b"1".to_vec(), Operator::NumberLiteral));

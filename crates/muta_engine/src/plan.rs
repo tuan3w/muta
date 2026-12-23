@@ -149,13 +149,13 @@ pub struct TestFileInfo {
     has_mutable_top_level: bool,
 }
 
-fn parse(bytes: &[u8]) -> Option<tree_sitter::Tree> {
+pub(crate) fn parse(bytes: &[u8]) -> Option<tree_sitter::Tree> {
     let mut p = Parser::new();
     p.set_language(&tree_sitter_python::LANGUAGE.into()).ok()?;
     p.parse(bytes, None)
 }
 
-fn text<'a>(src: &'a [u8], n: Node<'a>) -> Option<&'a str> {
+pub(crate) fn text<'a>(src: &'a [u8], n: Node<'_>) -> Option<&'a str> {
     std::str::from_utf8(&src[n.start_byte()..n.end_byte()]).ok()
 }
 
@@ -296,7 +296,7 @@ fn subtree_has_dynamic(src: &[u8], node: Node<'_>) -> bool {
 /// True for a literal that cannot be mutated through a reference:
 /// numbers, strings, booleans, `None`, unary +/- on a number, and tuples
 /// of such values. Lists/dicts/sets/calls/names are shared state.
-fn is_immutable_literal(_src: &[u8], node: Node<'_>) -> bool {
+pub(crate) fn is_immutable_literal(_src: &[u8], node: Node<'_>) -> bool {
     match node.kind() {
         "integer" | "float" | "string" | "true" | "false" | "none" => true,
         "unary_expression" => {
@@ -334,7 +334,7 @@ fn root_identifier(node: Node<'_>, src: &[u8]) -> Option<String> {
 }
 
 /// Method names that mutate their receiver in place.
-const MUTATING_METHODS: &[&str] = &[
+pub(crate) const MUTATING_METHODS: &[&str] = &[
     "append",
     "extend",
     "insert",

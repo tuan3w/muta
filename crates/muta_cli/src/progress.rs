@@ -93,7 +93,6 @@ fn round1(x: f64) -> f64 {
 
 struct Worker {
     pid: u32,
-    assigned: usize,
     done: usize,
     running: bool,
     timed_out: bool,
@@ -307,10 +306,11 @@ impl RunObserver {
             .iter()
             .map(|(id, w)| {
                 let idle = now.duration_since(w.last_progress).as_secs_f64();
-                if w.running && idle > stall_after {
+                if let Some(current) = &w.current
+                    && idle > stall_after
+                {
                     warnings.push(format!(
-                        "worker {id}: no verdict for {idle:.0}s while on {} (see {REL_DIR}/workers/worker-{id}.log)",
-                        w.current.as_deref().unwrap_or("?")
+                        "worker {id}: no verdict for {idle:.0}s while on {current} (see {REL_DIR}/workers/worker-{id}.log)"
                     ));
                 }
                 if w.timed_out {
@@ -323,7 +323,6 @@ impl RunObserver {
                     "pid": w.pid,
                     "restarts": w.restarts,
                     "state": if w.running { "running" } else { "exited" },
-                    "assigned": w.assigned,
                     "done": w.done,
                     "current": w.current,
                     "current_secs": w.current.as_ref()
@@ -531,9 +530,7 @@ impl Observer for RunObserver {
             Event::WorkerStarted {
                 worker,
                 pid,
-                assigned,
                 attempt,
-                first,
             } => {
                 let now = Instant::now();
                 {
@@ -545,7 +542,7 @@ impl Observer for RunObserver {
                             w.pid = *pid;
                             w.running = true;
                             w.restarts += 1;
-                            w.current = first.map(loc);
+                            w.current = None;
                             w.current_since = now;
                             w.last_progress = now;
                         }
@@ -554,11 +551,10 @@ impl Observer for RunObserver {
                                 *worker,
                                 Worker {
                                     pid: *pid,
-                                    assigned: *assigned,
                                     done: 0,
                                     running: true,
                                     timed_out: false,
-                                    current: first.map(loc),
+                                    current: None,
                                     current_since: now,
                                     last_progress: now,
                                     last_log: None,
@@ -571,15 +567,22 @@ impl Observer for RunObserver {
                 }
                 self.log_event(json!({
                     "ev": "worker_start", "worker": worker, "pid": pid,
-                    "assigned": assigned, "attempt": attempt,
+                    "attempt": attempt,
                 }));
+            }
+            Event::MutantStarted { worker, mutant } => {
+                if let Some(w) = self.state.lock().workers.get_mut(worker) {
+                    let now = Instant::now();
+                    w.current = Some(loc(mutant));
+                    w.current_since = now;
+                    w.last_progress = now;
+                }
             }
             Event::MutantFinished {
                 worker,
                 outcome,
                 ms,
                 direct,
-                next,
             } => {
                 {
                     let mut st = self.state.lock();
@@ -604,8 +607,7 @@ impl Observer for RunObserver {
                         let now = Instant::now();
                         w.done += 1;
                         w.last_progress = now;
-                        w.current = next.map(loc);
-                        w.current_since = now;
+                        w.current = None;
                     }
                 }
                 self.log_event(mutant_event(outcome, *ms, *worker, *direct, false));
@@ -620,7 +622,6 @@ impl Observer for RunObserver {
             Event::WorkerFinished {
                 worker,
                 completed,
-                assigned,
                 timed_out,
             } => {
                 if let Some(w) = self.state.lock().workers.get_mut(worker) {
@@ -630,7 +631,7 @@ impl Observer for RunObserver {
                 }
                 self.log_event(json!({
                     "ev": "worker_end", "worker": worker, "completed": completed,
-                    "assigned": assigned, "timed_out": timed_out,
+                    "timed_out": timed_out,
                 }));
             }
         }
@@ -741,12 +742,11 @@ pub fn status(root: &Path, json_only: bool) -> Result<()> {
                 None => "idle".to_string(),
             };
             println!(
-                "  #{} pid {} {} {}/{}  {cur}  last verdict {:.1}s ago  stderr {} lines",
+                "  #{} pid {} {} {} done  {cur}  last verdict {:.1}s ago  stderr {} lines",
                 w["id"],
                 w["pid"],
                 w["state"].as_str().unwrap_or("?"),
                 w["done"],
-                w["assigned"],
                 w["idle_secs"].as_f64().unwrap_or(0.0),
                 w["stderr_lines"],
             );

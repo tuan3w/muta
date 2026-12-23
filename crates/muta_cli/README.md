@@ -1,6 +1,6 @@
 # muta_cli
 
-CLI for muta: the fastest Python mutation tester. AST-driven Python mutation testing
+CLI for muta: a fast Python mutation tester. AST-driven Python mutation testing
 built in Rust — parse once, mutate in memory, run tests in parallel workers, cache
 verdicts incrementally.
 

@@ -23,31 +23,24 @@ pub enum Event<'a> {
         syntax_skipped: usize,
     },
     /// A persistent worker process was spawned (or respawned after a death
-    /// or a timeout; `attempt` counts spawns of this worker) and still owns
-    /// the chunk of `assigned` mutants.
+    /// or a timeout; `attempt` counts spawns of this worker).
     WorkerStarted {
         worker: usize,
         pid: u32,
-        assigned: usize,
         attempt: usize,
-        /// First mutant the worker will execute.
-        first: Option<&'a Mutant>,
     },
+    /// A worker took a mutant from the shared queue.
+    MutantStarted { worker: usize, mutant: &'a Mutant },
     /// A verdict is final for one mutant.
     MutantFinished {
         /// `None` when no worker produced it (syntax skip, legacy
         /// per-mutant subprocess mode, batch failure).
         worker: Option<usize>,
         outcome: &'a MutantOutcome,
-        /// Time since the worker's previous response. For a worker's first
-        /// mutant that is time since the driver started, so it includes
-        /// interpreter startup and test imports. Requests are pipelined, so
-        /// otherwise this is the mutant's own cost.
+        /// The mutant's own cost, excluding interpreter startup.
         ms: u64,
         /// Verdict came from the direct-exec path (no pytest collection).
         direct: bool,
-        /// The mutant this worker moves on to next, if any.
-        next: Option<&'a Mutant>,
     },
     /// One line the worker wrote to stderr (interpreter tracebacks, plugin
     /// diagnostics). Delivered as it is written, not at worker exit.
@@ -56,7 +49,6 @@ pub enum Event<'a> {
     WorkerFinished {
         worker: usize,
         completed: usize,
-        assigned: usize,
         /// Worker stopped answering within its deadline.
         timed_out: bool,
     },

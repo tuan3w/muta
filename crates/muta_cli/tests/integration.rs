@@ -701,3 +701,177 @@ fn survivor_in_never_imported_module_is_marked_unexercised() {
         .any(|e| e["detail"].as_str().unwrap().contains("never imported"));
     assert!(!calc_marked, "exercised module must not be marked");
 }
+
+/// (path, line, col, operator) -> verdicts, plus every detail, from a run's
+/// ledger.
+fn verdicts_of(p: &Proj, extra: &[&str]) -> (Vec<String>, String) {
+    let mut args = vec![
+        "--no-cache",
+        "--no-direct",
+        "--jobs",
+        "1",
+        "--progress",
+        "off",
+    ];
+    args.extend(extra);
+    p.run(&args);
+    let ledger = std::fs::read_to_string(p.path().join(".muta/run/events.ndjson")).unwrap();
+    let mutants: Vec<serde_json::Value> = ledger
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|e| e["ev"] == "mutant")
+        .collect();
+    let mut verdicts: Vec<String> = mutants
+        .iter()
+        .map(|e| {
+            format!(
+                "{}:{}:{} {} {}",
+                e["path"], e["line"], e["col"], e["operator"], e["verdict"]
+            )
+        })
+        .collect();
+    verdicts.sort();
+    let details = mutants
+        .iter()
+        .map(|e| e["detail"].as_str().unwrap().to_string() + "\n")
+        .collect();
+    (verdicts, details)
+}
+
+/// Running only the tests that execute a mutated function must give the same
+/// verdicts as the full suite, also when tests reach the function's result
+/// without calling it: through a cache, a module fixture, or state left
+/// behind in the module.
+#[test]
+fn selected_tests_give_the_full_suites_verdicts() {
+    require_pytest();
+    let p = Proj::new(&[
+        (
+            "plain.py",
+            "def f(x):\n    return x + 3\n\ndef g(x):\n    return x * 5\n\ndef unused(x):\n    return x - 7\n",
+        ),
+        (
+            "cached.py",
+            "import functools\n\n@functools.lru_cache\ndef table():\n    return 2 + 3\n",
+        ),
+        ("fixed.py", "def build():\n    return [2 + 5]\n"),
+        (
+            "state.py",
+            "Q = []\n\ndef push(x):\n    Q.append(x)\n    Q.pop(-2 + 1)\n    return x\n\ndef size():\n    return len(Q)\n",
+        ),
+        (
+            "test_plain.py",
+            "from plain import f, g\n\ndef test_f():\n    assert f(1) == 4\n\ndef test_g():\n    assert g(2) == 10\n\ndef test_weak():\n    assert g(1)\n",
+        ),
+        (
+            "test_cached.py",
+            "from cached import table\n\ndef test_first():\n    assert table()\n\ndef test_second():\n    assert table() == 5\n",
+        ),
+        (
+            "test_fixed.py",
+            "import pytest\nfrom fixed import build\n\n@pytest.fixture(scope='module')\ndef built():\n    return build()\n\ndef test_first(built):\n    assert built\n\ndef test_second(built):\n    assert built == [7]\n",
+        ),
+        (
+            "test_state.py",
+            "import state\n\ndef test_push():\n    try:\n        state.push(1)\n    except Exception:\n        pass\n\ndef test_residue():\n    assert state.Q == []\n",
+        ),
+    ]);
+    let (full, _) = verdicts_of(&p, &["--no-select"]);
+    let (selected, details) = verdicts_of(&p, &[]);
+    assert_eq!(selected, full);
+    assert!(
+        details.contains("no test executes the mutated function"),
+        "selection was not active: {details}"
+    );
+    assert!(
+        full.iter()
+            .any(|v| v.contains("cached.py") && v.contains("killed"))
+            && full
+                .iter()
+                .any(|v| v.contains("fixed.py") && v.contains("killed"))
+            && full
+                .iter()
+                .any(|v| v.contains("state.py") && v.contains("killed")),
+        "the tricky modules must have mutants only the second test kills: {full:?}"
+    );
+}
+
+/// A test that needs an earlier one would fail when run without it, and the
+/// mutant would be reported killed for the wrong reason.
+#[test]
+fn order_dependent_suite_is_never_run_selectively() {
+    require_pytest();
+    let p = Proj::new(&[
+        (
+            "m.py",
+            "def f(x):\n    return x + 3\n\ndef g(x):\n    return x * 5\n\ndef h(x):\n    return x - 7\n",
+        ),
+        (
+            "test_m.py",
+            "import m\nseen = []\n\ndef test_setup():\n    seen.append(m.h(9))\n\ndef test_f():\n    assert seen\n    assert m.f(1)\n\ndef test_g():\n    assert m.g(1)\n",
+        ),
+    ]);
+    let (full, _) = verdicts_of(&p, &["--no-select"]);
+    let (selected, details) = verdicts_of(&p, &[]);
+    assert_eq!(selected, full);
+    assert!(
+        full.iter()
+            .any(|v| v.contains("m.py\":2") && v.contains("survived")),
+        "f's mutants survive the full suite: {full:?}"
+    );
+    assert!(!details.contains("1 passed"), "ran a subset: {details}");
+}
+
+/// Packages installed inside the project (an in-tree virtualenv) are not
+/// project code: they must stay imported between mutants. Purging them
+/// re-imported pytest itself for every mutant.
+#[test]
+fn installed_packages_inside_the_project_are_imported_once() {
+    require_pytest();
+    let p = Proj::new(&[
+        ("calc.py", "def add(a, b):\n    return a + b + 5\n"),
+        (
+            "conftest.py",
+            "import os, site, sys\nd = site.getusersitepackages()\nos.makedirs(d, exist_ok=True)\nwith open(os.path.join(d, 'installed.py'), 'w') as f:\n    f.write(\"open('imports.log', 'a').write('x')\\n\")\nif d not in sys.path:\n    sys.path.append(d)\nimport installed\n",
+        ),
+        (
+            "test_calc.py",
+            "from calc import add\n\ndef test_add():\n    assert add(1, 2) == 8\n",
+        ),
+    ]);
+    let out = Command::new(muta_bin())
+        .args([
+            "run",
+            "--no-cache",
+            "--no-direct",
+            "--jobs",
+            "1",
+            "--tests",
+            ".",
+        ])
+        .arg("--root")
+        .arg(p.path())
+        .arg("--python")
+        .arg(python())
+        .env("PYTHONUSERBASE", p.path().join(".venv"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report = read_json(&p.path().join(".muta/report.json"));
+    assert!(report["killed"].as_u64().unwrap() > 1, "{report}");
+    let imports = std::fs::read_to_string(p.path().join("imports.log")).unwrap();
+    assert_eq!(imports, "x", "one import in the only worker");
+}
+
+/// `1` used to be "mutated" to `1`: a survivor no test could ever kill.
+#[test]
+fn no_mutant_equals_the_original_source() {
+    let p = Proj::new(&[("m.py", "def f(x):\n    return x + 1 - 0 + 2\n")]);
+    let out = Command::new(muta_bin())
+        .args(["mutants", "--operators", "number-literal", "--root"])
+        .arg(p.path())
+        .output()
+        .unwrap();
+    let listed = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(listed.lines().count(), 1, "only the 2 changes: {listed}");
+}

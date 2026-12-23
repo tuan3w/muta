@@ -1,19 +1,20 @@
-// diag: no-op comment
 //! Parallel test execution for mutants.
 //!
 //! Design goals:
-//!  - one interpreter startup per mutant is the floor; we batch many mutants
-//!    into a single pytest process via a mutation hook module (`muta_runner`),
-//!    so the cost of python startup is amortised.
-//!  - workers are OS processes (no GIL contention), scheduled by rayon.
+//!  - interpreter and pytest startup are paid once per worker: a few
+//!    persistent python processes serve all mutants from one shared queue.
+//!  - workers are OS processes (no GIL contention), each driven by a thread.
+//!  - a mutant runs only the tests that can notice it (see `select`).
 //!  - every mutant verdict is keyed by (file content hash, mutant id, test
 //!    config hash) so reruns only execute what changed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -21,6 +22,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::mutate::Mutant;
 use crate::observe::{Event, Observer};
+use crate::plan::DirectPlan;
+use crate::select::{Baseline, Choice, Selection, Selector};
 use crate::source::SourceFile;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -52,8 +55,9 @@ pub struct RunConfig {
     pub python: String,
     /// per-mutant timeout in seconds.
     pub timeout_secs: u64,
-    /// number of mutants to batch per pytest process.
-    pub batch_size: usize,
+    /// `timeout_secs` is only an upper bound: once the unmutated suite has
+    /// been timed, a mutant gets 10x that plus 5s.
+    pub adaptive_timeout: bool,
     /// parallel worker processes.
     pub jobs: usize,
     /// extra dirs to prepend to PYTHONPATH (sitecustomize hook location).
@@ -63,6 +67,9 @@ pub struct RunConfig {
     /// skip pytest for mutants covered by a statically-planned direct test
     /// call (canary-proven; falls back to pytest on any uncertainty).
     pub direct_exec: bool,
+    /// on the pytest path, run only the tests that execute the mutated
+    /// function (worker mode only; full suite on any uncertainty).
+    pub select_tests: bool,
 }
 
 impl Default for RunConfig {
@@ -71,11 +78,12 @@ impl Default for RunConfig {
             test_args: vec!["tests".to_string(), "-q".to_string()],
             python: "python3".to_string(),
             timeout_secs: 30,
-            batch_size: 64,
+            adaptive_timeout: false,
             jobs: num_cpus::get(),
             hook_dir: PathBuf::new(),
             worker_mode: false,
             direct_exec: false,
+            select_tests: false,
         }
     }
 }
@@ -102,8 +110,6 @@ pub struct Runner {
     cfg: RunConfig,
     root: PathBuf,
     observer: Option<Arc<dyn Observer>>,
-    /// Monotonic worker id across all batches of one run.
-    next_worker: AtomicUsize,
 }
 
 /// Emit a `MutantFinished` event if anyone is listening.
@@ -113,7 +119,6 @@ fn notify_finished(
     outcome: &MutantOutcome,
     ms: u64,
     direct: bool,
-    next: Option<&Mutant>,
 ) {
     if let Some(o) = obs {
         o.on_event(&Event::MutantFinished {
@@ -121,7 +126,6 @@ fn notify_finished(
             outcome,
             ms,
             direct,
-            next,
         });
     }
 }
@@ -132,7 +136,6 @@ impl Runner {
             cfg,
             root: root.into(),
             observer: None,
-            next_worker: AtomicUsize::new(0),
         }
     }
 
@@ -146,7 +149,7 @@ impl Runner {
         &self.cfg
     }
 
-    /// Run all mutants, batched and parallel.
+    /// Run all mutants in parallel; outcomes are ordered by mutant id.
     pub fn run(
         &self,
         mutants: &[Mutant],
@@ -187,7 +190,7 @@ impl Runner {
             })
             .collect();
         for o in &broken_outcomes {
-            notify_finished(&self.observer, None, o, 0, false, None);
+            notify_finished(&self.observer, None, o, 0, false);
         }
         let runnable: Vec<Mutant> = runnable.into_iter().cloned().collect();
         if runnable.is_empty() {
@@ -222,192 +225,87 @@ impl Runner {
                 syntax_skipped: broken_outcomes.len(),
             });
         }
-        let batches: Vec<&[Mutant]> = mutants.chunks(self.cfg.batch_size.max(1)).collect();
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(self.cfg.jobs)
-            .build()
-            .context("failed to build rayon pool")?;
-        let results: Vec<Vec<MutantOutcome>> = pool.install(|| {
-            batches
-                .into_par_iter()
-                .map(|batch| match self.run_batch(batch, files, &plans) {
-                    Ok(outcomes) => outcomes,
-                    Err(e) => {
-                        // one batch failing must not kill the run: mark all its
-                        // mutants as Error and continue.
-                        eprintln!("batch failed: {e:#}");
-                        batch
-                            .iter()
-                            .map(|m| {
-                                let o = MutantOutcome {
-                                    mutant_id: m.id,
-                                    path: m.path.to_string(),
-                                    line: m.line,
-                                    col: m.col,
-                                    operator: format!("{:?}", m.operator),
-                                    verdict: TestVerdict::Error,
-                                    detail: format!("batch error: {e}"),
-                                };
-                                notify_finished(&self.observer, None, &o, 0, false, None);
-                                o
-                            })
-                            .collect()
-                    }
-                })
-                .collect()
-        });
-        let mut outcomes = results.into_iter().flatten().collect::<Vec<_>>();
+        let mut outcomes = if self.cfg.worker_mode {
+            self.run_worker_mode(mutants, files, &plans)
+        } else {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(self.cfg.jobs)
+                .build()
+                .context("failed to build rayon pool")?;
+            pool.install(|| {
+                mutants
+                    .par_iter()
+                    .map(|m| {
+                        let t = Instant::now();
+                        let o = self.run_single(m);
+                        let ms = t.elapsed().as_millis() as u64;
+                        notify_finished(&self.observer, None, &o, ms, false);
+                        o
+                    })
+                    .collect()
+            })
+        };
         outcomes.extend(broken_outcomes);
+        outcomes.sort_by_key(|o| o.mutant_id);
         Ok(outcomes)
     }
 
-    fn run_batch(
-        &self,
-        batch: &[Mutant],
-        _files: &HashMap<Arc<str>, SourceFile>,
-        plans: &HashMap<u64, crate::plan::DirectPlan>,
-    ) -> Result<Vec<MutantOutcome>> {
-        if self.cfg.worker_mode {
-            // One long-lived pytest process per chunk serves many mutants:
-            // interpreter + pytest startup is paid once, per-mutant cost is
-            // just collection + execution with purged import state.
-            Ok(self.run_worker_mode(batch, plans))
-        } else {
-            let outcomes: Vec<MutantOutcome> = batch
-                .par_iter()
-                .map(|m| {
-                    let t = std::time::Instant::now();
-                    let o = self.run_single(m);
-                    notify_finished(
-                        &self.observer,
-                        None,
-                        &o,
-                        t.elapsed().as_millis() as u64,
-                        false,
-                        None,
-                    );
-                    o
-                })
-                .collect();
-            Ok(outcomes)
-        }
-    }
-
-    /// Persistent-worker mode: a few long-lived python processes each own a
-    /// chunk of the mutants and serve them back to back, so interpreter and
-    /// pytest startup are paid once per worker instead of once per mutant.
+    /// Persistent-worker mode: a few long-lived python processes serve every
+    /// mutant from one shared queue, so interpreter and pytest startup are
+    /// paid once per worker and a slow mutant never strands others behind it.
     ///
     /// A worker that outlives `--timeout` on one mutant, or dies, is killed
-    /// and respawned, and ONLY the mutant it was running is blamed; the rest
-    /// of its chunk carries on with a fresh process. Workers run in their own
-    /// threads, truly concurrently.
+    /// and respawned, and ONLY the mutant it was running is blamed.
     fn run_worker_mode(
         &self,
         mutants: &[Mutant],
-        plans: &HashMap<u64, crate::plan::DirectPlan>,
+        files: &HashMap<Arc<str>, SourceFile>,
+        plans: &HashMap<u64, DirectPlan>,
     ) -> Vec<MutantOutcome> {
-        if mutants.is_empty() {
-            return Vec::new();
-        }
-        // Each worker pays a one-time fixed cost (interpreter startup plus the
-        // test module imports, ~60-90ms), so a worker needs a few mutants to
-        // earn its keep: ask for one worker per MIN_MUTANTS_PER_WORKER
-        // mutants, up to --jobs. The old hard cap of 4 left most cores idle
-        // on real projects: measured on markupsafe (253 mutants) 4 workers
-        // 56s, 8 workers 31s, 16 workers 16s, 28 workers 10.5s, with
-        // identical verdicts; small suites are unaffected (a 50-mutant run
-        // takes 0.30s at 4, 12 or 25 workers).
-        const MIN_MUTANTS_PER_WORKER: usize = 4;
+        // A worker has a fixed startup cost (~20-40ms) that a handful of
+        // direct-exec mutants (~1ms each) do not earn back; a pytest-path
+        // mutant always does.
+        const MIN_DIRECT_PER_WORKER: usize = 4;
+        let direct = mutants.iter().filter(|m| plans.contains_key(&m.id)).count();
         let nworkers = self
             .cfg
             .jobs
             .max(1)
-            .min(mutants.len().div_ceil(MIN_MUTANTS_PER_WORKER));
-        // Dynamic dispatch over many small chunks instead of one static
-        // partition per worker. A static partition strands a worker on a
-        // hanging or slow (full-pytest) mutant while the rest idle at the
-        // tail; here each worker claims the next chunk from a shared atomic
-        // counter whenever its process answers, so fast workers steal work
-        // from slow ones and the last chunk starts as early as possible.
-        // Risky mutants (inside a loop body, where a mutation can change
-        // termination) are ordered first so any hang starts at worker
-        // startup and its --timeout expires in parallel with all the cheap
-        // work, instead of after a prefix of cheap mutants. Verdicts are
-        // keyed by mutant id, not position, so this is correctness-neutral.
-        // Within a chunk, non-loop mutants still run first so a hang
-        // strands at most a couple of mutants.
-        let mut ordered: Vec<Mutant> = mutants.to_vec();
-        ordered.sort_by_key(|m| !m.in_loop);
-        let chunk = ordered.len().div_ceil((nworkers * 2).max(1)).max(1);
-        let mut specs: Vec<Vec<Mutant>> = Vec::new();
-        for chunk_mutants in ordered.chunks(chunk) {
-            let mut c: Vec<Mutant> = chunk_mutants.to_vec();
-            c.sort_by_key(|m| !m.in_loop);
-            specs.push(c);
-        }
-        let worker_base = self.next_worker.fetch_add(nworkers, Ordering::Relaxed);
-        let spawn = Arc::new(self.worker_spawn());
-        let plans_ref = Arc::new(plans.clone());
-        let timeout_secs = self.cfg.timeout_secs;
-        let next = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<MutantOutcome>)>();
-        let nthreads = nworkers.min(specs.len());
-        let mut join_handles = Vec::with_capacity(nthreads);
-        for idx in 0..nthreads {
-            let tx = tx.clone();
-            let spawn = Arc::clone(&spawn);
-            let plans = Arc::clone(&plans_ref);
-            let next = Arc::clone(&next);
-            let observer = self.observer.clone();
-            let worker = worker_base + idx;
-            let specs_ref: Vec<Vec<Mutant>> = specs.clone();
-            let n_mutants = mutants.len();
-            join_handles.push(std::thread::spawn(move || {
-                let mut out: Vec<MutantOutcome> = Vec::with_capacity(n_mutants);
-                loop {
-                    let ci = next.fetch_add(1, Ordering::Relaxed);
-                    if ci >= specs_ref.len() {
-                        break;
-                    }
-                    out.extend(run_worker_chunk(
-                        &specs_ref[ci],
-                        &spawn,
-                        timeout_secs,
-                        &plans,
-                        worker,
-                        &observer,
-                    ));
-                }
-                let _ = tx.send((idx, out));
-            }));
-        }
-        drop(tx);
-        let mut by_idx: Vec<Option<Vec<MutantOutcome>>> = (0..nthreads).map(|_| None).collect();
-        for (idx, out) in rx.iter() {
-            if let Some(slot) = by_idx.get_mut(idx) {
-                *slot = Some(out);
-            }
-        }
-        for h in join_handles {
-            let _ = h.join();
-        }
+            .min(mutants.len() - direct + direct.div_ceil(MIN_DIRECT_PER_WORKER));
+        let selector = self.cfg.select_tests.then(|| Selector::new(mutants, files));
+        let pool = Pool {
+            mutants,
+            plans,
+            sched: Scheduler::new(mutants, plans, selector, nworkers),
+            spawn: self.worker_spawn(),
+            timeout: Duration::from_secs(self.cfg.timeout_secs.max(1)),
+            adaptive_timeout: self.cfg.adaptive_timeout,
+            observer: &self.observer,
+        };
+        let results: Vec<WorkerResult> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..nworkers)
+                .map(|worker| {
+                    let pool = &pool;
+                    s.spawn(move || pool.serve(worker))
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
         let mut outcomes = Vec::with_capacity(mutants.len());
-        let mut reported = 0usize;
-        for slot in by_idx.iter().flatten() {
-            reported += slot.len();
-            outcomes.extend(slot.iter().cloned());
+        let mut gave_up = None;
+        for r in results {
+            outcomes.extend(r.outcomes);
+            gave_up = gave_up.or(r.gave_up);
         }
-        if reported < mutants.len() {
-            // A worker thread died mid-run: synthesize Error for every
-            // mutant without an outcome so no mutant is silently dropped.
+        if outcomes.len() < mutants.len() {
+            // Every worker gave up: no mutant may be silently dropped.
+            let detail = gave_up.unwrap_or_else(|| "worker thread missing".into());
             let done: std::collections::HashSet<u64> =
                 outcomes.iter().map(|o| o.mutant_id).collect();
-            for m in mutants {
-                if !done.contains(&m.id) {
-                    let o = outcome(m, TestVerdict::Error, "worker thread missing".into());
-                    notify_finished(&self.observer, None, &o, 0, false, None);
-                    outcomes.push(o);
-                }
+            for m in mutants.iter().filter(|m| !done.contains(&m.id)) {
+                let o = outcome(m, TestVerdict::Error, detail.clone());
+                notify_finished(&self.observer, None, &o, 0, false);
+                outcomes.push(o);
             }
         }
         outcomes
@@ -486,105 +384,563 @@ fn outcome(m: &Mutant, verdict: TestVerdict, detail: String) -> MutantOutcome {
     }
 }
 
-fn reap(child: &mut std::process::Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+/// One unit of work for a worker process.
+enum Job {
+    /// Run `mutants[idx]`, through its direct-exec plan if `direct`.
+    Mutant { idx: usize, direct: bool },
+    /// Measure the unmutated suite, as a whole.
+    Whole,
+    /// Measure one test file on its own, in reverse order.
+    File { only: String, all: Arc<Vec<String>> },
 }
 
-/// Why a worker process stopped serving its queue.
-enum Failure {
-    /// Never got ready (spawn failure, crash or hang during startup). Not
-    /// attributable to any mutant.
-    Startup(String),
-    /// The process exited (crash, `os._exit`, OOM kill) while running a
-    /// mutant; carries its exit status.
-    Died(String),
-    /// A mutant ran past `--timeout`; the worker was killed.
-    TimedOut,
+enum Next {
+    Job(Job),
+    /// Nothing to do until the baselines are in.
+    Wait,
+    Done,
 }
 
-/// One worker's whole chunk of mutants. Guarantees one outcome per mutant:
-/// when the process dies or hangs, the mutant it was running gets the blame
-/// (Error / Timeout) and a fresh process serves the remainder.
-fn run_worker_chunk(
-    batch: &[Mutant],
-    spawn: &WorkerSpawn,
-    timeout_secs: u64,
-    plans: &HashMap<u64, crate::plan::DirectPlan>,
-    worker: usize,
-    observer: &Option<Arc<dyn Observer>>,
-) -> Vec<MutantOutcome> {
-    let timeout = std::time::Duration::from_secs(timeout_secs.max(1));
-    let mut out: Vec<MutantOutcome> = Vec::with_capacity(batch.len());
-    let mut attempt = 0usize;
-    let mut startup_failures = 0usize;
-    let mut timeouts = 0usize;
-    let push = |out: &mut Vec<MutantOutcome>, m: &Mutant, v: TestVerdict, detail: String| {
-        let o = outcome(m, v, detail);
-        notify_finished(observer, Some(worker), &o, 0, false, None);
-        out.push(o);
-    };
-    while out.len() < batch.len() {
-        let rest = &batch[out.len()..];
-        let (answered, failure) = run_worker_session(
-            rest,
-            batch.len(),
-            spawn,
-            timeout,
-            plans,
-            worker,
-            attempt,
-            observer,
-        );
-        out.extend(answered);
-        attempt += 1;
-        let Some(failure) = failure else { break };
-        match failure {
-            Failure::Startup(why) => {
-                startup_failures += 1;
-                if startup_failures >= 2 {
-                    // Not the mutants' fault and retrying will not help.
-                    let detail = format!("worker failed to start twice: {why}");
-                    for m in &batch[out.len()..] {
-                        push(&mut out, m, TestVerdict::Error, detail.clone());
-                    }
+enum Phase {
+    /// No baseline measured (yet): too few mutants would profit.
+    Idle,
+    Measuring,
+    /// Selection is final; `None` = the suite does not allow it.
+    Ready(Option<Arc<Selection>>),
+}
+
+struct SchedState {
+    /// Mutants that do not depend on the baselines.
+    ready: VecDeque<(usize, bool)>,
+    /// Pytest-path mutants that run fewer tests once the baselines are in.
+    selectable: VecDeque<usize>,
+    phase: Phase,
+    whole: Option<Baseline>,
+    /// How long the whole unmutated suite took.
+    suite_time: Option<Duration>,
+    all_files: Arc<Vec<String>>,
+    files_todo: Vec<String>,
+    files_running: usize,
+    per_file: Vec<Baseline>,
+}
+
+/// Shared work queue. Loop mutants go first: they are the ones that can hang,
+/// and a hang costs least while other work is still pending.
+struct Scheduler {
+    state: Mutex<SchedState>,
+    changed: Condvar,
+    selector: Option<Selector>,
+    /// Selectable mutants needed to pay for the baselines. Those cost about
+    /// two suite runs of wall time, which is what this many full runs cost.
+    threshold: usize,
+}
+
+impl Scheduler {
+    fn new(
+        mutants: &[Mutant],
+        plans: &HashMap<u64, DirectPlan>,
+        selector: Option<Selector>,
+        nworkers: usize,
+    ) -> Self {
+        let threshold = 2 * nworkers;
+        let mut order: Vec<usize> = (0..mutants.len()).collect();
+        order.sort_by_key(|&i| {
+            let m = &mutants[i];
+            (!m.in_loop, plans.contains_key(&m.id))
+        });
+        let (mut selectable, mut ready): (VecDeque<usize>, VecDeque<usize>) =
+            order.iter().partition(|&&i| {
+                let m = &mutants[i];
+                !plans.contains_key(&m.id) && selector.as_ref().is_some_and(|s| s.is_selectable(m))
+            });
+        if selectable.len() <= threshold {
+            selectable.clear();
+            ready = order.into();
+        }
+        Self {
+            state: Mutex::new(SchedState {
+                ready: ready
+                    .into_iter()
+                    .map(|i| (i, plans.contains_key(&mutants[i].id)))
+                    .collect(),
+                selectable,
+                phase: Phase::Idle,
+                whole: None,
+                suite_time: None,
+                all_files: Arc::default(),
+                files_todo: Vec::new(),
+                files_running: 0,
+                per_file: Vec::new(),
+            }),
+            changed: Condvar::new(),
+            selector,
+            threshold,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SchedState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn next(&self) -> Next {
+        let mut guard = self.lock();
+        let st = &mut *guard;
+        let full = |i: usize| Job::Mutant {
+            idx: i,
+            direct: false,
+        };
+        let ready = |st: &mut SchedState| {
+            st.ready
+                .pop_front()
+                .map(|(idx, direct)| Job::Mutant { idx, direct })
+        };
+        let job = match st.phase {
+            Phase::Idle if st.selectable.len() > self.threshold => {
+                st.phase = Phase::Measuring;
+                Some(Job::Whole)
+            }
+            Phase::Idle => ready(st).or_else(|| st.selectable.pop_front().map(full)),
+            Phase::Measuring => {
+                if let Some(only) = st.files_todo.pop() {
+                    st.files_running += 1;
+                    let all = Arc::clone(&st.all_files);
+                    return Next::Job(Job::File { only, all });
                 }
+                return ready(st).map_or(Next::Wait, Next::Job);
             }
-            Failure::Died(status) => {
-                startup_failures = 0;
-                let m = &batch[out.len()];
-                let detail = format!(
-                    "worker process died while running this mutant ({status}); worker restarted"
-                );
-                push(&mut out, m, TestVerdict::Error, detail);
+            Phase::Ready(_) => st.selectable.pop_front().map(full).or_else(|| ready(st)),
+        };
+        job.map_or(Next::Done, Next::Job)
+    }
+
+    /// Block until `next` may have something else to say.
+    fn wait(&self) {
+        let st = self.lock();
+        if matches!(st.phase, Phase::Measuring) && st.files_todo.is_empty() && st.ready.is_empty() {
+            drop(self.changed.wait(st));
+        }
+    }
+
+    /// The direct-exec attempt was inconclusive: run it through pytest.
+    fn fall_back(&self, idx: usize, m: &Mutant) {
+        let mut st = self.lock();
+        if self.selector.as_ref().is_some_and(|s| s.is_selectable(m)) {
+            st.selectable.push_back(idx);
+        } else {
+            st.ready.push_front((idx, false));
+        }
+        self.changed.notify_all();
+    }
+
+    /// Hand a job back untouched (its worker could not start).
+    fn give_back(&self, job: Job) {
+        match job {
+            Job::Mutant { idx, direct } => {
+                self.lock().ready.push_front((idx, direct));
+                self.changed.notify_all();
             }
-            Failure::TimedOut => {
-                startup_failures = 0;
-                timeouts += 1;
-                let m = &batch[out.len()];
-                let detail = format!(
-                    "mutant exceeded --timeout {}s; worker killed and restarted",
-                    timeout.as_secs()
-                );
-                push(&mut out, m, TestVerdict::Timeout, detail);
+            Job::Whole | Job::File { .. } => self.measured(&job, None),
+        }
+    }
+
+    /// Record a baseline and how long it took (`None`: it could not be
+    /// measured).
+    fn measured(&self, job: &Job, result: Option<(Baseline, Duration)>) {
+        let mut st = self.lock();
+        let (base, took) = result.unzip();
+        if matches!(job, Job::Whole) {
+            st.suite_time = took;
+        }
+        if !matches!(st.phase, Phase::Measuring) {
+            return; // another baseline already ruled selection out
+        }
+        let usable = match (job, base) {
+            (_, None) => false,
+            (Job::File { .. }, Some(b)) => {
+                st.per_file.push(b);
+                st.files_running -= 1;
+                true
+            }
+            (_, Some(b)) => {
+                st.files_todo = b.files();
+                st.all_files = Arc::new(st.files_todo.clone());
+                st.whole = Some(b);
+                !st.files_todo.is_empty()
+            }
+        };
+        if !usable {
+            st.files_todo.clear();
+            st.phase = Phase::Ready(None);
+        } else if st.files_todo.is_empty() && st.files_running == 0 {
+            let selection = match (&self.selector, &st.whole) {
+                (Some(s), Some(whole)) => s.resolve(whole, &st.per_file),
+                _ => None,
+            };
+            st.phase = Phase::Ready(selection.map(Arc::new));
+        }
+        if let Phase::Ready(sel) = &st.phase
+            && std::env::var("MUTA_DEBUG").is_ok()
+        {
+            let state = if sel.is_some() { "on" } else { "off" };
+            eprintln!("[muta] test selection: {state}");
+        }
+        self.changed.notify_all();
+    }
+
+    fn suite_time(&self) -> Option<Duration> {
+        self.lock().suite_time
+    }
+
+    fn choice(&self, m: &Mutant) -> (Choice, Option<Arc<Selection>>) {
+        if let Phase::Ready(Some(sel)) = &self.lock().phase
+            && let Some(s) = &self.selector
+        {
+            return (s.choice(m, sel), Some(Arc::clone(sel)));
+        }
+        (Choice::Full, None)
+    }
+}
+
+/// A live worker process.
+struct Session {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    replies: Receiver<String>,
+    stderr: Receiver<String>,
+    worker: usize,
+    started: Instant,
+    /// The test list was sent, so requests may refer to tests by index.
+    has_tests: bool,
+    warmed: bool,
+}
+
+/// Why a worker process did not answer a request.
+enum Failure {
+    /// The process exited (crash, `os._exit`, OOM kill); carries its status.
+    Died(String),
+    /// No answer within this time.
+    TimedOut(Duration),
+}
+
+impl Session {
+    fn start(
+        spawn: &WorkerSpawn,
+        worker: usize,
+        attempt: usize,
+        timeout: Duration,
+        observer: &Option<Arc<dyn Observer>>,
+    ) -> std::result::Result<Session, String> {
+        let mut child = spawn_worker(spawn).map_err(|e| format!("spawn failed: {e}"))?;
+        if let Some(o) = observer {
+            o.on_event(&Event::WorkerStarted {
+                worker,
+                pid: child.id(),
+                attempt,
+            });
+        }
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            unreachable!("spawn_worker pipes all three streams");
+        };
+        let (rtx, replies) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for_each_line(stdout, |line| rtx.send(line.to_string()).is_ok());
+        });
+        // stderr: streamed line by line to the observer (tracebacks must be
+        // visible while a worker is hung, not only after it dies), and kept
+        // (bounded) for MUTA_DEBUG output.
+        let (etx, stderr_rx) = std::sync::mpsc::channel::<String>();
+        let obs = observer.clone();
+        std::thread::spawn(move || {
+            let mut all = String::new();
+            for_each_line(stderr, |line| {
+                if let Some(o) = &obs {
+                    o.on_event(&Event::WorkerLog { worker, line });
+                }
+                if all.len() < 64 * 1024 {
+                    all.push_str(line);
+                    all.push('\n');
+                }
+                true
+            });
+            let _ = etx.send(all);
+        });
+        let mut session = Session {
+            child,
+            stdin,
+            replies,
+            stderr: stderr_rx,
+            worker,
+            started: Instant::now(),
+            has_tests: false,
+            warmed: false,
+        };
+        // Handshake: the worker prints READY once its interpreter is set up,
+        // so the per-mutant clock never counts startup.
+        let startup = Duration::from_secs(30) + timeout;
+        match session.recv(startup) {
+            Ok(l) if l == "READY" => Ok(session),
+            Ok(other) => Err(format!("unexpected first line from worker: {other:?}")),
+            Err(Failure::TimedOut(_)) => {
+                Err(format!("worker not ready after {}s", startup.as_secs()))
+            }
+            Err(Failure::Died(status)) => Err(format!("worker exited during startup ({status})")),
+        }
+    }
+
+    /// Send without expecting an answer. A dead worker is noticed by `recv`.
+    fn send(&mut self, line: &str) {
+        let _ = self
+            .stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| self.stdin.flush());
+    }
+
+    fn recv(&mut self, timeout: Duration) -> std::result::Result<String, Failure> {
+        self.replies.recv_timeout(timeout).map_err(|e| match e {
+            RecvTimeoutError::Timeout => Failure::TimedOut(timeout),
+            RecvTimeoutError::Disconnected => Failure::Died(exit_desc(&mut self.child)),
+        })
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if std::env::var("MUTA_DEBUG").is_ok()
+            && let Ok(s) = self.stderr.recv_timeout(Duration::from_millis(200))
+        {
+            eprintln!(
+                "[muta] worker {} stderr ({:.2?}): {}",
+                self.worker,
+                self.started.elapsed(),
+                s.chars().take(500).collect::<String>()
+            );
+        }
+    }
+}
+
+/// Feed lines (lossy UTF-8, no terminator) to `f` until EOF or `f` says stop.
+fn for_each_line(stream: impl std::io::Read, mut f: impl FnMut(&str) -> bool) {
+    let mut r = std::io::BufReader::new(stream);
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        buf.clear();
+        match r.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                if !f(line.trim_end_matches(['\n', '\r'])) {
+                    break;
+                }
             }
         }
     }
-    if let Some(o) = observer {
-        o.on_event(&Event::WorkerFinished {
-            worker,
-            completed: out.len(),
-            assigned: batch.len(),
-            timed_out: timeouts > 0,
-        });
-    }
-    out
 }
 
-fn request_line(m: &Mutant, plans: &HashMap<u64, crate::plan::DirectPlan>) -> String {
+struct WorkerResult {
+    outcomes: Vec<MutantOutcome>,
+    /// Set when this worker's process would not start.
+    gave_up: Option<String>,
+}
+
+/// Everything the worker threads share.
+struct Pool<'a> {
+    mutants: &'a [Mutant],
+    plans: &'a HashMap<u64, DirectPlan>,
+    sched: Scheduler,
+    spawn: WorkerSpawn,
+    timeout: Duration,
+    adaptive_timeout: bool,
+    observer: &'a Option<Arc<dyn Observer>>,
+}
+
+impl Pool<'_> {
+    /// How long one mutant may take.
+    fn mutant_timeout(&self) -> Duration {
+        match self.sched.suite_time() {
+            Some(t) if self.adaptive_timeout => self.timeout.min(t * 10 + Duration::from_secs(5)),
+            _ => self.timeout,
+        }
+    }
+    /// One worker thread: take jobs until there are none, (re)starting its
+    /// process as needed. Every mutant taken gets exactly one outcome.
+    fn serve(&self, worker: usize) -> WorkerResult {
+        let mut out: Vec<MutantOutcome> = Vec::new();
+        let mut gave_up = None;
+        let mut session: Option<Session> = None;
+        let mut attempt = 0usize;
+        let mut timed_out = false;
+        'jobs: loop {
+            let next = self.sched.next();
+            if matches!(next, Next::Done) {
+                break;
+            }
+            // Start (or restart) the process before looking at the job.
+            let mut failures = 0;
+            while session.is_none() {
+                match Session::start(&self.spawn, worker, attempt, self.timeout, self.observer) {
+                    Ok(s) => session = Some(s),
+                    Err(why) => {
+                        failures += 1;
+                        if failures == 2 {
+                            // Not the mutant's fault and retrying will not
+                            // help; other workers may still take it.
+                            if let Next::Job(job) = next {
+                                self.sched.give_back(job);
+                            }
+                            gave_up = Some(format!("worker failed to start twice: {why}"));
+                            break 'jobs;
+                        }
+                    }
+                }
+                attempt += 1;
+            }
+            let Some(live) = session.as_mut() else {
+                unreachable!("the loop above only ends with a session");
+            };
+            let job = match next {
+                Next::Job(job) => job,
+                Next::Wait | Next::Done => {
+                    if !live.warmed {
+                        // Import pytest while there is nothing else to do.
+                        live.send("W\n");
+                        live.warmed = true;
+                    }
+                    self.sched.wait();
+                    continue;
+                }
+            };
+            let Job::Mutant { idx, direct } = job else {
+                let t = Instant::now();
+                let result = self.measure(live, &job).map(|b| (b, t.elapsed()));
+                if result.is_none() {
+                    session = None;
+                }
+                self.sched.measured(&job, result);
+                continue;
+            };
+            let m = &self.mutants[idx];
+            if let Some(o) = self.observer {
+                o.on_event(&Event::MutantStarted { worker, mutant: m });
+            }
+            let t = Instant::now();
+            let o = match self.run_mutant(live, m, direct) {
+                Ok(Some(o)) => o,
+                Ok(None) => {
+                    self.sched.fall_back(idx, m);
+                    continue;
+                }
+                Err(failure) => {
+                    session = None;
+                    match failure {
+                        Failure::Died(status) => outcome(
+                            m,
+                            TestVerdict::Error,
+                            format!(
+                                "worker process died while running this mutant ({status}); worker restarted"
+                            ),
+                        ),
+                        Failure::TimedOut(limit) => {
+                            timed_out = true;
+                            let limit = if limit == self.timeout {
+                                format!("--timeout {}s", limit.as_secs())
+                            } else {
+                                format!(
+                                    "{:.1}s (10x the unmutated suite + 5s)",
+                                    limit.as_secs_f64()
+                                )
+                            };
+                            let detail =
+                                format!("mutant exceeded {limit}; worker killed and restarted");
+                            outcome(m, TestVerdict::Timeout, detail)
+                        }
+                    }
+                }
+            };
+            let ms = t.elapsed().as_millis() as u64;
+            notify_finished(self.observer, Some(worker), &o, ms, direct);
+            out.push(o);
+        }
+        if let Some(o) = self.observer {
+            o.on_event(&Event::WorkerFinished {
+                worker,
+                completed: out.len(),
+                timed_out,
+            });
+        }
+        WorkerResult {
+            outcomes: out,
+            gave_up,
+        }
+    }
+
+    /// `Ok(None)`: direct-exec was inconclusive.
+    fn run_mutant(
+        &self,
+        live: &mut Session,
+        m: &Mutant,
+        direct: bool,
+    ) -> std::result::Result<Option<MutantOutcome>, Failure> {
+        let mut request = String::new();
+        if !direct {
+            let (choice, selection) = self.sched.choice(m);
+            match choice {
+                Choice::Full => {}
+                Choice::Unreached { module_loaded } => {
+                    let detail = if module_loaded {
+                        "no test executes the mutated function; mutant not exercised"
+                    } else {
+                        "muta: mutated module never imported by the tests; mutant not exercised"
+                    };
+                    return Ok(Some(outcome(m, TestVerdict::Survived, detail.into())));
+                }
+                Choice::Tests(ids) => {
+                    if let Some(sel) = selection.filter(|_| !live.has_tests) {
+                        live.send(&format!("T {}\n", serde_json::json!(sel.tests)));
+                        live.has_tests = true;
+                    }
+                    let ids: Vec<String> = ids.iter().map(u32::to_string).collect();
+                    request = format!("S {} ", ids.join(","));
+                }
+            }
+        }
+        let plan = self.plans.get(&m.id).filter(|_| direct);
+        request.push_str(&request_line(m, plan));
+        live.send(&request);
+        let reply = live.recv(self.mutant_timeout())?;
+        Ok((reply != "FALLBACK").then(|| parse_worker_resp(m, &reply)))
+    }
+
+    fn measure(&self, live: &mut Session, job: &Job) -> Option<Baseline> {
+        let (only, all) = match job {
+            Job::File { only, all } => (Some(only), Some(all.as_ref())),
+            _ => (None, None),
+        };
+        let targets = self.sched.selector.as_ref()?.target_paths();
+        let spec = serde_json::json!({"targets": targets, "only": only, "all": all});
+        live.send(&format!("B {spec}\n"));
+        // The whole suite may well be slower than one mutant is allowed to
+        // be: that is when selection pays off most.
+        let reply = live.recv(self.timeout * 10).ok()?;
+        match reply.strip_prefix("BASE ") {
+            Some(json) => serde_json::from_str(json).ok(),
+            None => {
+                if std::env::var("MUTA_DEBUG").is_ok() {
+                    eprintln!("[muta] baseline unusable: {reply}");
+                }
+                None
+            }
+        }
+    }
+}
+
+fn request_line(m: &Mutant, plan: Option<&DirectPlan>) -> String {
     // An "R " prefix marks a loop-body mutant: the worker enables its
     // hang detector on the pytest path for it.
-    let body = match plans.get(&m.id) {
+    let body = match plan {
         Some(plan) => {
             // Direct-exec request:
             // D <start>:<end>:<rep>:<target> <baseline_mods_b64> <run_mods_b64>
@@ -622,175 +978,6 @@ fn request_line(m: &Mutant, plans: &HashMap<u64, crate::plan::DirectPlan>) -> St
     if m.in_loop { format!("R {body}") } else { body }
 }
 
-/// One worker process serving `slice` in order. Returns the verdicts it
-/// produced and, if it stopped early, why. The per-mutant clock starts when
-/// the worker becomes ready or answers the previous mutant (requests are
-/// pipelined, so a mutant's cost is the gap between consecutive answers).
-#[allow(clippy::too_many_arguments)]
-fn run_worker_session(
-    slice: &[Mutant],
-    assigned: usize,
-    spawn: &WorkerSpawn,
-    timeout: std::time::Duration,
-    plans: &HashMap<u64, crate::plan::DirectPlan>,
-    worker: usize,
-    attempt: usize,
-    observer: &Option<Arc<dyn Observer>>,
-) -> (Vec<MutantOutcome>, Option<Failure>) {
-    use std::io::{BufRead, Write};
-    use std::time::{Duration, Instant};
-    let mut child = match spawn_worker(spawn) {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                Vec::new(),
-                Some(Failure::Startup(format!("spawn failed: {e}"))),
-            );
-        }
-    };
-    if let Some(o) = observer {
-        o.on_event(&Event::WorkerStarted {
-            worker,
-            pid: child.id(),
-            assigned,
-            attempt,
-            first: slice.first(),
-        });
-    }
-    // stdin: a writer thread feeds every request, then parks holding the pipe
-    // open (EOF would make the worker spin on "BYE") until the session ends.
-    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-    if let Some(mut stdin) = child.stdin.take() {
-        let lines: Vec<String> = slice.iter().map(|m| request_line(m, plans)).collect();
-        std::thread::spawn(move || {
-            for l in lines {
-                if stdin
-                    .write_all(l.as_bytes())
-                    .and_then(|_| stdin.flush())
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            let _ = stop_rx.recv();
-        });
-    }
-    // stdout: one response line per mutant, read on a dedicated thread.
-    let (rtx, rrx) = std::sync::mpsc::channel::<String>();
-    if let Some(o) = child.stdout.take() {
-        std::thread::spawn(move || {
-            let mut r = std::io::BufReader::new(o);
-            let mut buf: Vec<u8> = Vec::new();
-            loop {
-                buf.clear();
-                match r.read_until(b'\n', &mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let s = String::from_utf8_lossy(&buf)
-                            .trim_end_matches(['\n', '\r'])
-                            .to_string();
-                        if rtx.send(s).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-    }
-    // stderr: streamed line by line to the observer (tracebacks must be
-    // visible while a worker is hung, not only after it dies), and kept
-    // (bounded) for MUTA_DEBUG output.
-    let (etx, erx) = std::sync::mpsc::channel::<String>();
-    if let Some(e) = child.stderr.take() {
-        let observer = observer.clone();
-        std::thread::spawn(move || {
-            let mut all = String::new();
-            let mut r = std::io::BufReader::new(e);
-            let mut buf: Vec<u8> = Vec::new();
-            loop {
-                buf.clear();
-                match r.read_until(b'\n', &mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let line = String::from_utf8_lossy(&buf);
-                        if let Some(o) = &observer {
-                            o.on_event(&Event::WorkerLog {
-                                worker,
-                                line: line.trim_end_matches(['\n', '\r']),
-                            });
-                        }
-                        if all.len() < 64 * 1024 {
-                            all.push_str(&line);
-                        }
-                    }
-                }
-            }
-            let _ = etx.send(all);
-        });
-    }
-    let started = Instant::now();
-    let finish =
-        |child: &mut std::process::Child, answered: Vec<MutantOutcome>, f: Option<Failure>| {
-            reap(child);
-            drop(stop_tx);
-            if std::env::var("MUTA_DEBUG").is_ok()
-                && let Ok(s) = erx.recv_timeout(Duration::from_millis(200))
-            {
-                eprintln!(
-                    "[muta] worker {worker} stderr ({:.2?}): {}",
-                    started.elapsed(),
-                    &s[..s.len().min(500)]
-                );
-            }
-            (answered, f)
-        };
-    // Handshake: the worker prints READY once its interpreter is set up.
-    let startup = Duration::from_secs(30) + timeout;
-    match rrx.recv_timeout(startup) {
-        Ok(l) if l == "READY" => {}
-        Ok(other) => {
-            let why = format!("unexpected first line from worker: {other:?}");
-            return finish(&mut child, Vec::new(), Some(Failure::Startup(why)));
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            let why = format!("worker not ready after {}s", startup.as_secs());
-            return finish(&mut child, Vec::new(), Some(Failure::Startup(why)));
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            let why = format!("worker exited during startup ({})", exit_desc(&mut child));
-            return finish(&mut child, Vec::new(), Some(Failure::Startup(why)));
-        }
-    }
-    let mut answered: Vec<MutantOutcome> = Vec::with_capacity(slice.len());
-    let mut last = Instant::now();
-    for (i, m) in slice.iter().enumerate() {
-        let wait = timeout.saturating_sub(last.elapsed());
-        let resp = match rrx.recv_timeout(wait) {
-            Ok(r) => r,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                return finish(&mut child, answered, Some(Failure::TimedOut));
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                let status = exit_desc(&mut child);
-                return finish(&mut child, answered, Some(Failure::Died(status)));
-            }
-        };
-        let o = parse_worker_resp(m, &resp);
-        let now = Instant::now();
-        notify_finished(
-            observer,
-            Some(worker),
-            &o,
-            now.duration_since(last).as_millis() as u64,
-            plans.contains_key(&m.id),
-            slice.get(i + 1),
-        );
-        last = now;
-        answered.push(o);
-    }
-    finish(&mut child, answered, None)
-}
-
 fn parse_worker_resp(m: &Mutant, resp: &str) -> MutantOutcome {
     let mk = |v: TestVerdict, d: String| MutantOutcome {
         mutant_id: m.id,
@@ -801,9 +988,6 @@ fn parse_worker_resp(m: &Mutant, resp: &str) -> MutantOutcome {
         verdict: v,
         detail: d,
     };
-    if resp == "BYE" {
-        return mk(TestVerdict::Error, "worker exited".into());
-    }
     if let Some(rest) = resp.strip_prefix("OK ") {
         // OK <code> <detail-on-one-line>
         let mut parts = rest.splitn(2, ' ');
@@ -943,8 +1127,8 @@ def _measure_baseline(target, test_specs):
 
         def _btrace(frame, event, arg):
             if event == "call":
-                return _btrace
-            if event == "line" and frame.f_code.co_filename == cf:
+                return _btrace if frame.f_code.co_filename == cf else None
+            if event == "line":
                 counts[frame.f_lineno] = counts.get(frame.f_lineno, 0) + 1
             return _btrace
 
@@ -1009,19 +1193,230 @@ def _rp(p):
     return r
 
 
+def _library_dirs():
+    """Where the interpreter's own and installed packages live. A virtualenv
+    inside the project is still a library: purging it would re-import pytest
+    itself for every mutant, and C extensions cannot be imported twice."""
+    import site
+    dirs = [os.path.dirname(os.__file__)]
+    try:
+        dirs += site.getsitepackages()
+        dirs.append(site.getusersitepackages())
+    except Exception:
+        pass
+    here = _rp(root) + os.sep
+    out = {os.path.realpath(d) + os.sep for d in dirs}
+    return tuple(d for d in out if not here.startswith(d))
+
+
+_library = _library_dirs()
+_project_cache = {}
+
+
+def _in_project(p):
+    r = _project_cache.get(p)
+    if r is None:
+        real = _rp(p) + os.sep
+        r = real.startswith(_rp(root) + os.sep) and not real.startswith(_library)
+        if len(_project_cache) < 65536:
+            _project_cache[p] = r
+    return r
+
+
 def purge():
-    rootreal = _rp(root)
-    prefix = rootreal + os.sep
     for name in list(sys.modules):
-        mod = sys.modules.get(name)
-        f = getattr(mod, "__file__", None)
-        if f:
-            r = _rp(f)
-            if r.startswith(prefix) or r == rootreal:
-                del sys.modules[name]
+        f = getattr(sys.modules.get(name), "__file__", None)
+        if f and _in_project(f):
+            del sys.modules[name]
     for key in list(sys.path_importer_cache):
-        if _rp(key).startswith(rootreal):
+        if _in_project(key):
             del sys.path_importer_cache[key]
+
+
+# --- Test selection (pytest path) ---
+
+class _Coverage:
+    """Which test executes which function of the mutation targets.
+
+    `code` is called for every code object that starts running and files its
+    first line under the current test (`ctx`; -1 = outside any test)."""
+
+    def __init__(self, targets):
+        self._targets = {os.path.realpath(os.path.join(root, t)): t for t in targets}
+        self._slots = {}
+        self.cov = {}
+        self.ctx = -1
+        # Set when executions may have been missed.
+        self.broken = None
+        self._tool = None
+        self._profile = None
+
+    def code(self, code):
+        fn = code.co_filename
+        try:
+            slot = self._slots[fn]
+        except KeyError:
+            t = self._targets.get(os.path.realpath(os.path.join(root, fn)))
+            slot = self._slots[fn] = None if t is None else self.cov.setdefault(t, {})
+        if slot is None:
+            return False
+        if code.co_name != "<module>":
+            slot.setdefault(code.co_firstlineno, set()).add(self.ctx)
+        return True
+
+    def start(self):
+        mon = getattr(sys, "monitoring", None)
+        if mon is None:
+            import threading
+            code = self.code
+
+            def _profile(frame, event, arg):
+                if event == "call":
+                    code(frame.f_code)
+            self._profile = _profile
+            threading.setprofile(_profile)
+            sys.setprofile(_profile)
+            return
+        for tool in (3, 4):
+            if mon.get_tool(tool) is None:
+                break
+        else:
+            self.broken = "no free sys.monitoring tool id"
+            return
+        mon.use_tool_id(tool, "muta")
+        self._tool = tool
+
+        def _started(code, offset, _file=self.code, _disable=mon.DISABLE):
+            return None if _file(code) else _disable
+        ev = mon.events
+        mon.register_callback(tool, ev.PY_START, _started)
+        mon.register_callback(tool, ev.PY_RESUME, _started)
+        mon.set_events(tool, ev.PY_START | ev.PY_RESUME)
+
+    def check(self):
+        """Between tests: is the recorder still installed?"""
+        if self._tool is None and sys.getprofile() is not self._profile:
+            self.broken = "a test replaced sys.setprofile"
+
+    def stop(self):
+        if self._tool is not None:
+            mon = sys.monitoring
+            mon.set_events(self._tool, 0)
+            mon.free_tool_id(self._tool)
+        elif getattr(sys, "monitoring", None) is None:
+            import threading
+            sys.setprofile(None)
+            threading.setprofile(None)
+
+
+_coverage = None
+_tests = []
+
+
+def _before_fork():
+    # A forked child runs mutated code this process never sees.
+    if _coverage is not None:
+        _coverage.broken = "a test forked"
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(before=_before_fork)
+
+
+def _make_plugin(keep=None, skip_files=(), only_file=None, coverage=None):
+    """pytest plugin that restricts a run to `keep` (node ids) or `only_file`,
+    and records per-test outcomes and coverage for a baseline."""
+    import pytest
+
+    class _Plugin:
+        # Collection did not find exactly the tests it was asked for.
+        mismatch = False
+
+        def __init__(self):
+            self.tests = []
+            self.outcomes = {}
+
+        def pytest_ignore_collect(self, collection_path):
+            if skip_files and _rp(str(collection_path)) in skip_files:
+                return True
+            return None
+
+        @pytest.hookimpl(trylast=True)
+        def pytest_collection_modifyitems(self, items):
+            if keep is not None:
+                items[:] = [i for i in items if i.nodeid in keep]
+                if len(items) != len(keep):
+                    self.mismatch = True
+                    items[:] = []
+            elif only_file is not None:
+                items[:] = [i for i in items if _rp(str(i.path)) == only_file]
+                items.reverse()
+
+    if coverage is None:
+        return _Plugin()
+
+    class _Baseline(_Plugin):
+        @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+        def pytest_runtest_protocol(self, item):
+            coverage.ctx = len(self.tests)
+            self.tests.append((item.nodeid, _rp(str(item.path))))
+            yield
+            coverage.check()
+            coverage.ctx = -1
+
+        def pytest_runtest_logreport(self, report):
+            self.outcomes.setdefault(report.nodeid, []).append(report.outcome)
+
+    return _Baseline()
+
+
+def run_baseline(spec):
+    """Measure the unmutated suite (or one file of it, in reverse order)."""
+    global _coverage
+    import json
+    import io as _io
+    import contextlib as _cl
+    import pytest
+    if getattr(pytest, "version_tuple", (0,))[0] < 7:
+        return "BAD pytest older than 7"
+    only = spec["only"]
+    skip = {f for f in spec["all"] or () if f != only}
+    os.environ.pop("MUTA_TARGET", None)
+    os.environ.pop("MUTA_EDIT", None)
+    purge()
+    cov = _coverage = _Coverage(spec["targets"])
+    plugin = _make_plugin(skip_files=skip, only_file=only, coverage=cov)
+    buf = _io.StringIO()
+    try:
+        with _cl.redirect_stdout(buf), _cl.redirect_stderr(buf):
+            cov.start()
+            try:
+                code = int(pytest.main(_pytest_args(), plugins=[plugin]))
+            finally:
+                cov.stop()
+    except BaseException as e:
+        return "BAD pytest crashed: %r" % (e,)
+    finally:
+        _coverage = None
+    if code != 0:
+        return "BAD unmutated tests exit with %d" % code
+    if cov.broken:
+        return "BAD " + cov.broken
+    return "BASE " + json.dumps({
+        "tests": [(n, f, ",".join(plugin.outcomes.get(n, ()))) for n, f in plugin.tests],
+        "cov": {
+            t: {line: sorted(ctxs) for line, ctxs in lines.items()}
+            for t, lines in cov.cov.items()
+        },
+    })
+
+
+def _pytest_args():
+    # --assert=plain: assertion rewriting only improves failure messages,
+    # never pass/fail, and its per-import recompilation of every purged test
+    # module costs ~50ms on the first pytest.main of a worker. Plain asserts
+    # still raise.
+    return test_args + ["-p", "no:cacheprovider", "-p", "no:unraisableexception", "--assert=plain", "-q", "--no-header", "-x", "--tb=no"]
 
 
 def _parse_mods(mods_b64):
@@ -1141,32 +1536,31 @@ def _run_direct_body(req, mut_lines, test_specs):
 
                 def _trace(frame, event, arg, _fired=fired, _cf=cf, _counts=_line_counts, _frames=_frame_counts, _growth=_growth):
                     if event == "call":
-                        return _trace
-                    if event == "line":
+                        # Only frames of the mutated file are of interest.
                         # co_filename is the exact string the mutating finder
                         # produced for the module (same import machinery, same
-                        # root), so a direct string compare is safe and avoids
-                        # a realpath syscall per line event (~10x cheaper).
-                        if frame.f_code.co_filename == _cf:
-                            if frame.f_lineno in mut_lines:
-                                _fired["v"] = True
-                                if _cur_line_budget:
-                                    c = _counts.get(frame.f_lineno, 0) + 1
-                                    _counts[frame.f_lineno] = c
-                                    if c > _cur_line_budget.get(frame.f_lineno, 20000):
-                                        _hung_state["v"] = True
-                                        raise _HangDetected("line budget")
-                                    if c % 64 == 0 and _sample_growth(_growth, frame, c, max(20 * _cur_base_counts.get(frame.f_lineno, 0), 256)):
-                                        _hung_state["v"] = True
-                                        raise _HangDetected("geometric growth")
-                            if not _cur_line_budget:
-                                # No baseline: per-frame absolute budget on
-                                # mutated-file line events.
-                                n = _frames.get(id(frame), 0) + 1
-                                if n > _HANG_ABS_BUDGET:
+                        # root), so a direct string compare is safe.
+                        return _trace if frame.f_code.co_filename == _cf else None
+                    if event == "line":
+                        if frame.f_lineno in mut_lines:
+                            _fired["v"] = True
+                            if _cur_line_budget:
+                                c = _counts.get(frame.f_lineno, 0) + 1
+                                _counts[frame.f_lineno] = c
+                                if c > _cur_line_budget.get(frame.f_lineno, 20000):
                                     _hung_state["v"] = True
-                                    raise _HangDetected("absolute budget")
-                                _frames[id(frame)] = n
+                                    raise _HangDetected("line budget")
+                                if c % 64 == 0 and _sample_growth(_growth, frame, c, max(20 * _cur_base_counts.get(frame.f_lineno, 0), 256)):
+                                    _hung_state["v"] = True
+                                    raise _HangDetected("geometric growth")
+                        if not _cur_line_budget:
+                            # No baseline: per-frame absolute budget on
+                            # mutated-file line events.
+                            n = _frames.get(id(frame), 0) + 1
+                            if n > _HANG_ABS_BUDGET:
+                                _hung_state["v"] = True
+                                raise _HangDetected("absolute budget")
+                            _frames[id(frame)] = n
                     elif event == "return":
                         _frames.pop(id(frame), None)
                     return _trace
@@ -1213,7 +1607,17 @@ def target_stem(target):
     return stem
 
 
-def run_pytest(start, end, rep_b64, target, risky=False):
+def run_pytest(start, end, rep_b64, target, risky=False, tests=None):
+    """Run one mutant through pytest: the whole suite, or only `tests`
+    (indices into `_tests`)."""
+    plugin = None
+    if tests is not None:
+        chosen = [_tests[i] for i in tests]
+        files = {f for _, f in chosen}
+        plugin = _make_plugin(
+            keep={n for n, _ in chosen},
+            skip_files={f for _, f in _tests if f not in files},
+        )
     os.environ["MUTA_TARGET"] = target
     os.environ["MUTA_EDIT"] = "%d:%d:%s" % (start, end, rep_b64)
     purge()
@@ -1235,8 +1639,8 @@ def run_pytest(start, end, rep_b64, target, risky=False):
 
         def _htrace(frame, event, arg, _cfs=_cfs, _frames=_frames, _seen=_seen, _growth=_growth):
             if event == "call":
-                return _htrace
-            if event == "line" and frame.f_code.co_filename in _cfs:
+                return _htrace if frame.f_code.co_filename in _cfs else None
+            if event == "line":
                 _seen["cf"] = frame.f_code.co_filename
                 n = _frames.get(id(frame), 0) + 1
                 if n > _seen["max"]:
@@ -1262,11 +1666,7 @@ def run_pytest(start, end, rep_b64, target, risky=False):
                 sys.settrace(_htrace)
             try:
                 import pytest
-                # --assert=plain: assertion rewriting only improves failure
-                # messages, never pass/fail, and its per-import recompilation
-                # of every purged test module costs ~50ms on the first
-                # pytest.main of a worker. Plain asserts still raise.
-                code = int(pytest.main(test_args + ["-p", "no:cacheprovider", "-p", "no:unraisableexception", "--assert=plain", "-q", "--no-header", "-x", "--tb=no"]))
+                code = int(pytest.main(_pytest_args(), plugins=[plugin] if plugin else None))
             finally:
                 sys.settrace(None)
     except _HangDetected:
@@ -1288,6 +1688,9 @@ def run_pytest(start, end, rep_b64, target, risky=False):
         # budget, not the failure, is the verdict.
         print("OK 3 pytest: hang detected (absolute budget, --timeout %gs)" % timeout_secs, flush=True)
         return 3
+    if plugin is not None and plugin.mismatch:
+        # The mutant changed what gets collected: only the full suite can say.
+        return run_pytest(start, end, rep_b64, target, risky)
     detail = buf.getvalue()
     status = finder.status()
     if status == "not-applied":
@@ -1306,13 +1709,34 @@ def run_pytest(start, end, rep_b64, target, risky=False):
 
 
 def run_one():
+    global _tests
     line = sys.stdin.readline()
     if not line:
-        print("BYE", flush=True)
-        return None
+        sys.exit(0)  # the driver is gone
     line = line.strip()
-    if not line:
-        return run_one()
+    if line == "W":
+        try:
+            import pytest
+        except Exception:
+            pass  # reported by the first request that needs it
+        return None
+    if line.startswith("T "):
+        import json
+        _tests = json.loads(line[2:])
+        return None
+    if line.startswith("B "):
+        import json
+        try:
+            reply = run_baseline(json.loads(line[2:]))
+        except Exception as e:
+            reply = "BAD %r" % (e,)
+        print(reply.replace("\n", " "), flush=True)
+        return None
+    tests = None
+    if line.startswith("S "):
+        # Run only these tests: S <index>,<index>,... <request>
+        _, ids, line = line.split(" ", 2)
+        tests = [int(i) for i in ids.split(",")]
     risky = False
     if line.startswith("R "):
         # Loop-body mutant: enable the hang detector on the pytest path.
@@ -1330,11 +1754,11 @@ def run_one():
             target = fields[3] if len(fields) > 3 else ""
             res = run_direct((start, end, rep_b64, target, baseline_b64, run_b64))
             if res is None:
-                # fallback: full pytest path for this mutant
+                # inconclusive: the driver re-queues it for the pytest path
                 if os.environ.get("MUTA_WORKER_DEBUG"):
                     with open(os.environ.get("MUTA_WORKER_DEBUG_LOG", "/dev/null"), "a") as _f:
                         _f.write("fallback %d:%d\n" % (start, end))
-                run_pytest(start, end, rep_b64, target, risky)
+                print("FALLBACK", flush=True)
             else:
                 code, detail = res
                 if os.environ.get("MUTA_WORKER_DEBUG"):
@@ -1351,7 +1775,7 @@ def run_one():
     except Exception as e:
         print("ERR bad request: %r" % (e,), flush=True)
         return None
-    run_pytest(start, end, rep_b64, target, risky)
+    run_pytest(start, end, rep_b64, target, risky, tests)
     return None
 
 

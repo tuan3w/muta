@@ -44,7 +44,8 @@ struct Cli {
     #[arg(long, global = true, num_args = 1..)]
     tests: Vec<String>,
 
-    /// Per-mutant timeout in seconds (default: 30).
+    /// Per-mutant timeout in seconds (default: 10x the unmutated suite + 5s,
+    /// at most 30).
     #[arg(long, global = true)]
     timeout: Option<u64>,
 
@@ -76,6 +77,10 @@ struct Cli {
     /// Disable the sound direct-exec fast path (pytest worker for everything).
     #[arg(long, global = true)]
     no_direct: bool,
+    /// Run the whole test suite for every pytest-path mutant instead of only
+    /// the tests that execute the mutated function.
+    #[arg(long, global = true)]
+    no_select: bool,
 
     /// Use this directory's muta_plugin.py instead of the one embedded in the
     /// binary (for developing the plugin).
@@ -717,10 +722,11 @@ fn run_inner(
         test_args: test_args.clone(),
         python: cli.python.clone().unwrap_or_else(|| "python3".to_string()),
         timeout_secs: cli.timeout.unwrap_or(30),
-        batch_size: usize::MAX,
+        adaptive_timeout: cli.timeout.is_none(),
         jobs,
         worker_mode: !cli.no_worker,
         direct_exec: !cli.no_direct,
+        select_tests: !cli.no_select,
         hook_dir,
     };
     let runner = Runner::new(root, cfg).with_observer(obs.clone());

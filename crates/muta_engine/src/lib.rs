@@ -11,6 +11,7 @@ pub mod mutate;
 pub mod observe;
 pub mod plan;
 pub mod runner;
+pub mod select;
 pub mod source;
 
 pub use mutate::{Mutant, Operator, collect_mutants};

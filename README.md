@@ -1,4 +1,4 @@
-# muta — the fastest Python mutation tester
+# muta — a fast Python mutation tester
 
 AST-driven Python mutation testing built in Rust. Parse once, mutate in memory, run tests in parallel workers, cache verdicts incrementally.
 
@@ -6,26 +6,46 @@ AST-driven Python mutation testing built in Rust. Parse once, mutate in memory, 
 
 Mutation testing answers a question no coverage tool can: **if you changed the code, would your tests notice?** muta injects small bugs (mutants) into your source and re-runs your test suite against each. Surviving mutants are holes in your test suite.
 
-| Tool | Approach | Speed |
-|------|----------|-------|
-| mutmut | Python AST, sequential | ~31 mut/s (baseline) |
-| cosmic-ray | Python AST, sequential | similar |
-| **muta** | **Rust + tree-sitter, parallel workers, direct-exec** | **~413 mut/s aggregate (11.5x vs muta 0.2.5)** |
+Wall time, with the number of mutants each tool generated in brackets (Python
+3.14, 16 workers each, mutmut 3.10.0, cosmic-ray 8.9.0):
 
-Measured on the shipped `bench/` workload — 187 mutants across 11 source files
-(Python 3.14, `--jobs 16 --timeout 5 --no-cache`): **5.10s → 0.33–0.45s**,
-**11.5x** vs muta 0.2.5 (rescore, n=3, interleaved with pristine; verdicts
-identical, mutant for mutant). In the old run, 5.09s of the wall time was a
-single mutant that genuinely loops forever (a real mutation-testing finding:
-the suite has no guard against it); the worker now detects the numeric-state
-growth of such loops and verdicts it `timeout` in ~0.25s instead of burning
-the full per-mutant limit. Via:
+| Project | muta | mutmut | cosmic-ray |
+|---|---|---|---|
+| `bench/` | 0.39s (169) | 1.6s (231) | 24s (684) |
+| markupsafe | 1.6s (246) | 17.4s (329) | not run |
+| itsdangerous | 13.1s (538) | 12.4s (545) | not run |
+| cachetools | 22.6s (756) | 20.6s (1710) | not run |
+
+The tools generate different mutants, so compare time per mutant as well: muta
+is fastest on `bench/` and markupsafe, level with mutmut on itsdangerous, and
+about 2.5x slower than mutmut on cachetools.
+
+Measured on the `bench/` workload — 169 mutants across 11 source files
+(Python 3.14, `--jobs 16 --timeout 5 --no-cache`): **0.39s** median of 12 runs
+(best 0.33s). muta 0.2.5 took 5.10s, nearly all of it waiting for a single
+mutant that loops forever; the worker now detects the numeric-state growth of
+such loops and verdicts it `timeout` in ~0.25s instead of burning the full
+per-mutant limit. Via:
 
 1. **AST parsing in Rust** — tree-sitter parses once per file; operators are byte-range replacements computed up front.
-2. **Direct-exec fast path** — ~94% of mutants are applied by splicing bytes into the module's code object and re-executing, skipping pytest collection entirely (canary-guarded for soundness; wildcard-import test modules included).
-3. **Persistent workers** — one pytest process per chunk serves many mutants; interpreter + pytest startup is paid once per chunk, not per mutant.
+2. **Direct-exec fast path** — mutants covered by plain test functions (no fixtures, parameters or classes) are applied by splicing bytes into the module's code object and re-executing, skipping pytest collection entirely (canary-guarded for soundness; wildcard-import test modules included). That is 94% of the mutants in `bench/`, but none in the projects below.
+3. **Persistent workers** — a few long-lived pytest processes serve all mutants from one shared queue; interpreter + pytest startup is paid once per worker, not per mutant.
 4. **Incremental cache** — verdicts keyed by (file content hash, test-set fingerprint, edit); reruns only execute what changed.
-5. **Hang detection** — numeric-state growth in the worker trace verdicts infinite-loop mutants in ~0.25s instead of the full `--timeout`, without mis-verdicting slow-but-finite tests.
+5. **Test selection** — mutants that need pytest run only the tests that execute the mutated function (see [How it works](#how-it-works)).
+6. **Hang detection** — numeric-state growth in the worker trace verdicts infinite-loop mutants in ~0.25s instead of the full `--timeout`, without mis-verdicting slow-but-finite tests.
+
+On real projects, where mutants usually need pytest, test selection matters
+most. Against muta 0.3.0 with `--jobs 16` (single runs, except the first
+markupsafe row: best of 3). Verdicts are identical except for one mutant that
+0.3.0 wrongly reported as `timeout`:
+
+| Project | 0.3.0 | 0.4.0 |
+|---|---|---|
+| cachetools | 269.8s | 20.1s |
+| tomli | 72.4s | 20.1s |
+| itsdangerous | 16.2s | 11.3s |
+| markupsafe | 5.9s | 1.4s |
+| markupsafe, `.venv` inside the project | 11.4s | 1.4s |
 
 ## Installation
 
@@ -135,12 +155,13 @@ muta run --exclude vendor,build                     # skip paths
 muta run --no-cache                                 # force full re-run
 muta run --no-exclude-tests                         # also mutate test files
 muta run --jobs 4 --timeout 10                      # parallelism + per-mutant timeout
+muta run --no-select                                # full test suite for every pytest-path mutant
 muta report --json-only                             # raw JSON instead of table
 ```
 
 Test files are excluded from mutation by default (they are the oracle, and pytest's assertion-rewriting hook bypasses the mutation loader). Use `--no-exclude-tests` to include them deliberately.
 
-`--timeout` (also `timeout` in the config file) is a hard per-mutant limit, 30s by default. A mutant that exceeds it is verdicted `timeout`, its worker is killed and replaced, and the mutants queued behind it carry on. The same goes for a worker that dies (crash, `os._exit`, OOM kill): only the mutant it was running is marked `error`, with the exit status in its detail. The pytest plugin is embedded in the binary; `--hook-dir` is only for developing the plugin.
+`--timeout` (also `timeout` in the config file) is a hard per-mutant limit. Without it the limit is 30s, lowered to 10x the unmutated suite's run time + 5s once muta has timed the suite. A mutant that exceeds it is verdicted `timeout`, its worker is killed and replaced, and the mutants queued behind it carry on. The same goes for a worker that dies (crash, `os._exit`, OOM kill): only the mutant it was running is marked `error`, with the exit status in its detail. The pytest plugin is embedded in the binary; `--hook-dir` is only for developing the plugin.
 
 ## Watching a run (humans and agents)
 
@@ -170,11 +191,12 @@ tail -f .muta/run/events.ndjson       # follow live
 1. **Parse** — tree-sitter parses each Python file once.
 2. **Mutate** — walk the AST, emit byte-range replacements per operator.
 3. **Plan** — classify mutants into direct-exec (canary-verified) vs pytest paths.
-4. **Run** — persistent pytest workers apply mutations via a `muta_plugin.py` hook that intercepts the target module's import; direct-exec mutants splice the edit into the code object and re-execute.
-5. **Verdict** — exit 0 = survived, 1 = killed, 2 = error, 3 = timeout.
-6. **Cache** — verdicts keyed by (file hash, test fingerprint, edit); reruns only execute changed mutants.
+4. **Select** — when enough mutants need pytest, run the unmutated suite once as a whole and once file by file in reverse order, recording which tests execute which functions. A mutant then runs only the tests that execute its function; if there are none it survives without running.
+5. **Run** — persistent pytest workers apply mutations via a `muta_plugin.py` hook that intercepts the target module's import; direct-exec mutants splice the edit into the code object and re-execute.
+6. **Verdict** — exit 0 = survived, 1 = killed, 2 = error, 3 = timeout.
+7. **Cache** — verdicts keyed by (file hash, test fingerprint, edit); reruns only execute changed mutants.
 
-Soundness is non-negotiable: every direct-exec mutation is guarded by a trace canary that proves the mutated code actually ran, and a full regression suite covers verdict correctness, cache stability, bytecode-write isolation, and operator semantics.
+Soundness is non-negotiable: every direct-exec mutation is guarded by a trace canary that proves the mutated code actually ran. Test selection falls back to the full suite for everything when test outcomes depend on order, and for a single mutant when its function also runs at import, is run by different tests in the two measurements (caches, shared fixtures), or lives in a module whose functions write shared state. State leaking between tests in ways neither check can see is the remaining risk; `--no-select` rules it out. A full regression suite covers verdict correctness, cache stability, bytecode-write isolation, and operator semantics.
 
 ## Mutation operators
 
